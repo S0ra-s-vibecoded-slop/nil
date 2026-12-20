@@ -7,13 +7,18 @@ use std::{
     process::{ExitCode, ExitStatus},
 };
 
-use crate::{cli::Command, pkg::Package};
+use crate::{
+    cli::{Command, GlobalOpts},
+    pkg::Package,
+    xbps::TransactionPackage,
+};
 
 mod cli;
 mod colors;
 mod elevate;
 mod fzf;
 mod pkg;
+mod prefetch;
 mod xbps;
 
 use colors::{RED, RESET};
@@ -94,9 +99,11 @@ fn run() -> Res<()> {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     let parsed = cli::parse(&args)?;
-    let yes = parsed.yes;
+    dispatch(parsed.command, &parsed.opts)
+}
 
-    match parsed.command {
+fn dispatch(command: Command, opts: &GlobalOpts) -> Res<()> {
+    match command {
         Command::Help => {
             print!("{}", cli::HELP);
             Ok(())
@@ -105,72 +112,98 @@ fn run() -> Res<()> {
             println!("nil {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Command::Install { terms } => install(&terms, InstallMode::Normal, yes),
+        Command::Install { terms } => {
+            install(&terms, InstallMode::Normal, opts)
+        }
         Command::DevInstall { terms } => {
-            install(&terms, InstallMode::Devel, yes)
+            install(&terms, InstallMode::Devel, opts)
         }
         Command::ForceInstall { terms } => {
-            install(&terms, InstallMode::Force, yes)
+            install(&terms, InstallMode::Force, opts)
         }
-        Command::Remove { packages } => {
-            xbps::run_elevated("xbps-remove", &with_args(&["-v"], packages))
-        }
+        Command::Remove { packages } => xbps::run_elevated(
+            "xbps-remove",
+            &with_args(&["-v"], packages),
+            opts.verbose,
+        ),
         Command::RemoveRecursive { packages } => xbps::run_elevated(
             "xbps-remove",
             &with_args(&["-v", "-R"], packages),
+            opts.verbose,
         ),
-        Command::Autoremove => {
-            xbps::run_elevated("xbps-remove", &plain_args(&["-v", "-o"]))
-        }
-        Command::Cleanup => {
-            xbps::run_elevated("xbps-remove", &plain_args(&["-v", "-O"]))
-        }
+        Command::Autoremove => xbps::run_elevated(
+            "xbps-remove",
+            &plain_args(&["-v", "-o"]),
+            opts.verbose,
+        ),
+        Command::Cleanup => xbps::run_elevated(
+            "xbps-remove",
+            &plain_args(&["-v", "-O"]),
+            opts.verbose,
+        ),
         Command::Reconfigure { packages } => xbps::run_elevated(
             "xbps-reconfigure",
             &with_args(&["-v"], packages),
+            opts.verbose,
         ),
         Command::Sync => {
             let mut args = plain_args(&["-S"]);
-            append_yes(&mut args, yes);
-            xbps::run_elevated("xbps-install", &args)
+            append_yes(&mut args, opts.yes);
+            xbps::run_elevated("xbps-install", &args, opts.verbose)
         }
-        Command::Update => update(yes),
+        Command::Update => update(opts),
         Command::Search { terms } => search(&terms),
-        Command::SearchFile { file } => {
-            xbps::run("xbps-query", &with_args(&["-o"], [format!("*/{file}")]))
-        }
+        Command::SearchFile { file } => xbps::run(
+            "xbps-query",
+            &with_args(&["-o"], [format!("*/{file}")]),
+            opts.verbose,
+        ),
         Command::RemoteSearchFile { file } => xbps::run(
             "xbps-query",
             &with_args(&["-R", "-o"], [format!("*/{file}")]),
+            opts.verbose,
         ),
-        Command::Info { packages } => {
-            xbps::run("xbps-query", &with_args(&["-v", "-R"], packages))
+        Command::Info { packages } => xbps::run(
+            "xbps-query",
+            &with_args(&["-v", "-R"], packages),
+            opts.verbose,
+        ),
+        Command::List => {
+            xbps::run("xbps-query", &plain_args(&["-l"]), opts.verbose)
         }
-        Command::List => xbps::run("xbps-query", &plain_args(&["-l"])),
-        Command::FileList { package } => {
-            xbps::run("xbps-query", &with_args(&["-R", "-f"], [package]))
-        }
-        Command::Deps { package } => {
-            xbps::run("xbps-query", &with_args(&["-R", "-x"], [package]))
-        }
-        Command::Reverse { package } => {
-            xbps::run("xbps-query", &with_args(&["-R", "-X"], [package]))
-        }
-        Command::RepoList => repo_list(),
-        Command::AddRepo { package } => add_repo(package, yes),
+        Command::FileList { package } => xbps::run(
+            "xbps-query",
+            &with_args(&["-R", "-f"], [package]),
+            opts.verbose,
+        ),
+        Command::Deps { package } => xbps::run(
+            "xbps-query",
+            &with_args(&["-R", "-x"], [package]),
+            opts.verbose,
+        ),
+        Command::Reverse { package } => xbps::run(
+            "xbps-query",
+            &with_args(&["-R", "-X"], [package]),
+            opts.verbose,
+        ),
+        Command::RepoList => repo_list(opts),
+        Command::AddRepo { package } => add_repo(package, opts),
         Command::ListAlternatives => {
-            xbps::run("xbps-alternatives", &plain_args(&["-l"]))
+            xbps::run("xbps-alternatives", &plain_args(&["-l"]), opts.verbose)
         }
         Command::SetAlternative { package } => xbps::run_elevated(
             "xbps-alternatives",
             &with_args(&["-s"], [package]),
+            opts.verbose,
         ),
-        Command::WhatProvides { file } => what_provides(file),
-        Command::Passthrough { subcommand, args } => relay(&subcommand, &args),
+        Command::WhatProvides { file } => what_provides(file, opts),
+        Command::Passthrough { subcommand, args } => {
+            relay(&subcommand, &args, opts)
+        }
     }
 }
 
-fn install(terms: &[String], mode: InstallMode, yes: bool) -> Res<()> {
+fn install(terms: &[String], mode: InstallMode, opts: &GlobalOpts) -> Res<()> {
     elevate::root_guard()?;
     let packages = collect_candidates(terms)?;
     let selected = fzf::select(&packages)?;
@@ -185,30 +218,79 @@ fn install(terms: &[String], mode: InstallMode, yes: bool) -> Res<()> {
             selected.into_iter().map(|name| format!("{name}-devel")).collect()
         }
     };
-    let mut args = plain_args(&["-S"]);
+    let mut flags = plain_args(&["-S"]);
     if matches!(mode, InstallMode::Force) {
-        args.push("-f".to_string());
+        flags.push("-f".to_string());
     }
-    append_yes(&mut args, yes);
-    args.extend(selected);
-    xbps::run_elevated("xbps-install", &args)
+    append_yes(&mut flags, opts.yes);
+    run_install_transaction(&flags, &selected, opts)
 }
 
-fn update(yes: bool) -> Res<()> {
-    let mut args = plain_args(&["-Suv"]);
-    append_yes(&mut args, yes);
-    xbps::run_elevated("xbps-install", &args)
+fn update(opts: &GlobalOpts) -> Res<()> {
+    let mut flags = plain_args(&["-Suv"]);
+    append_yes(&mut flags, opts.yes);
+    run_install_transaction(&flags, &[], opts)
 }
 
-fn add_repo(package: String, yes: bool) -> Res<()> {
-    let mut install_args = Vec::new();
-    append_yes(&mut install_args, yes);
-    install_args.push(package);
-    xbps::run_elevated("xbps-install", &install_args)?;
+fn run_install_transaction(
+    flags: &[String],
+    packages: &[String],
+    opts: &GlobalOpts,
+) -> Res<()> {
+    let Some(config) = prefetch::config_if_enabled(opts) else {
+        let args = concat_args(flags, packages);
+        return xbps::run_elevated("xbps-install", &args, opts.verbose);
+    };
 
     let mut sync_args = plain_args(&["-S"]);
-    append_yes(&mut sync_args, yes);
-    xbps::run_elevated("xbps-install", &sync_args)
+    append_yes(&mut sync_args, opts.yes);
+    xbps::run_elevated("xbps-install", &sync_args, opts.verbose)?;
+
+    let plan = dry_run_plan(flags, packages, opts);
+    if !plan.is_empty()
+        && let Err(err) = prefetch::prefetch(&plan, &config, opts.verbose)
+    {
+        eprintln!("[nil] warning: prefetch failed: {}", err.message);
+    }
+
+    let args = concat_args(flags, packages);
+    xbps::run_elevated("xbps-install", &args, opts.verbose)
+}
+
+fn dry_run_plan(
+    flags: &[String],
+    packages: &[String],
+    opts: &GlobalOpts,
+) -> Vec<TransactionPackage> {
+    let mut args = plain_args(&["-n"]);
+    args.extend(flags.iter().cloned());
+    args.extend(packages.iter().cloned());
+    match xbps::run_output("xbps-install", &args, opts.verbose) {
+        Ok(output) => {
+            if opts.verbose && !output.trim().is_empty() {
+                eprintln!("[nil] dry-run output:\n{}", output.trim_end());
+            }
+            xbps::parse_dry_run(&output)
+        }
+        Err(err) => {
+            eprintln!(
+                "[nil] warning: dry-run failed, skipping prefetch: {}",
+                err.message
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn add_repo(package: String, opts: &GlobalOpts) -> Res<()> {
+    let mut install_args = Vec::new();
+    append_yes(&mut install_args, opts.yes);
+    install_args.push(package);
+    xbps::run_elevated("xbps-install", &install_args, opts.verbose)?;
+
+    let mut sync_args = plain_args(&["-S"]);
+    append_yes(&mut sync_args, opts.yes);
+    xbps::run_elevated("xbps-install", &sync_args, opts.verbose)
 }
 
 fn search(terms: &[String]) -> Res<()> {
@@ -222,28 +304,31 @@ fn search(terms: &[String]) -> Res<()> {
     Ok(())
 }
 
-fn repo_list() -> Res<()> {
-    xbps::run("xbps-query", &plain_args(&["-L"]))?;
+fn repo_list(opts: &GlobalOpts) -> Res<()> {
+    xbps::run("xbps-query", &plain_args(&["-L"]), opts.verbose)?;
     println!("Add a repository with: nil addrepo <pkg>");
     Ok(())
 }
 
-fn what_provides(file: String) -> Res<()> {
+fn what_provides(file: String, opts: &GlobalOpts) -> Res<()> {
     if elevate::find_in_path("xlocate").is_none() {
         return Err(NilError::usage(
             "xlocate not found in PATH\nInstall plocate, or try: nil remotesearchfile <file>",
         ));
     }
-    xbps::run("xlocate", &[file])
+    xbps::run("xlocate", &[file], opts.verbose)
 }
 
-fn relay(subcommand: &str, args: &[String]) -> Res<()> {
+fn relay(subcommand: &str, args: &[String], opts: &GlobalOpts) -> Res<()> {
     let program = format!("xbps-{subcommand}");
     let Some(path) = elevate::find_in_path(&program) else {
         return Err(NilError::usage(format!(
             "unknown xbps subcommand '{subcommand}': '{program}' not found in PATH"
         )));
     };
+    if opts.verbose {
+        eprintln!("[nil] running: {program} {}", args.join(" "));
+    }
     relay_exec(&path, &program, args)
 }
 
@@ -305,6 +390,12 @@ fn with_args(
 ) -> Vec<String> {
     let mut args = plain_args(prefix);
     args.extend(rest);
+    args
+}
+
+fn concat_args(prefix: &[String], rest: &[String]) -> Vec<String> {
+    let mut args = prefix.to_vec();
+    args.extend(rest.iter().cloned());
     args
 }
 
