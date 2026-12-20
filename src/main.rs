@@ -18,8 +18,10 @@ mod colors;
 mod elevate;
 mod fzf;
 mod pkg;
+mod plist;
 mod prefetch;
 mod preview;
+mod preview_cache;
 mod xbps;
 
 use colors::{RED, RESET};
@@ -92,6 +94,12 @@ enum InstallMode {
     Force,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransactionKind {
+    Install,
+    Update,
+}
+
 fn main() -> ExitCode {
     use std::io::IsTerminal;
 
@@ -140,12 +148,16 @@ fn run(parsed: cli::Parsed, color: bool) -> Res<()> {
 
 fn dispatch(command: Command, opts: &GlobalOpts, color: bool) -> Res<()> {
     match command {
-        Command::Help => write_stdout(format_args!("{}", cli::HELP)),
+        Command::Help => {
+            write_stdout(format_args!("{}", cli::render_help(color)))
+        }
         Command::Version => {
             write_stdout(format_args!("nil {}\n", env!("CARGO_PKG_VERSION")))
         }
         Command::InstallAll => install_all(opts, color),
-        Command::Preview { package } => preview_package(&package, color),
+        Command::Preview { package } => {
+            preview_package(&package, color, opts.verbose)
+        }
         Command::Install { terms } => {
             install(&terms, InstallMode::Normal, opts, color)
         }
@@ -180,11 +192,7 @@ fn dispatch(command: Command, opts: &GlobalOpts, color: bool) -> Res<()> {
             &with_args(&["-v"], packages),
             opts.verbose,
         ),
-        Command::Sync => {
-            let mut args = plain_args(&["-S"]);
-            append_yes(&mut args, opts.yes);
-            xbps::run_elevated("xbps-install", &args, opts.verbose)
-        }
+        Command::Sync => sync(opts),
         Command::Update => update(opts),
         Command::Search { terms } => search(&terms, color),
         Command::SearchFile { file } => xbps::run(
@@ -260,6 +268,7 @@ fn select_and_install(
     opts: &GlobalOpts,
     color: bool,
 ) -> Res<()> {
+    preview_cache::prewarm(opts.verbose);
     let selected = fzf::select(packages, color)?;
     if selected.is_empty() {
         write_stdout(format_args!("No operations to be done.\n"))?;
@@ -272,34 +281,51 @@ fn select_and_install(
             selected.into_iter().map(|name| format!("{name}-devel")).collect()
         }
     };
-    let mut flags = plain_args(&["-S"]);
+    let mut flags = Vec::new();
     if matches!(mode, InstallMode::Force) {
         flags.push("-f".to_string());
     }
     append_yes(&mut flags, opts.yes);
-    run_install_transaction(&flags, &selected, opts)
+    run_install_transaction(&flags, &selected, opts, TransactionKind::Install)
 }
 
-fn preview_package(package: &str, color: bool) -> Res<()> {
-    let args = with_args(&["-R", "-v"], [package.to_string()]);
-    let output = xbps::run_output("xbps-query", &args, false)?;
-    let rendered = preview::colorize(&output, color);
+fn preview_package(package: &str, color: bool, verbose: bool) -> Res<()> {
+    let output = if let Some(output) = preview_cache::lookup(package, verbose) {
+        output
+    } else {
+        let args = with_args(&["-R", "-v"], [package.to_string()]);
+        xbps::run_output("xbps-query", &args, verbose)?
+    };
+    let rendered = preview::render(&output, color);
     write_stdout(format_args!("{rendered}"))
 }
 
+fn sync(opts: &GlobalOpts) -> Res<()> {
+    let mut args = plain_args(&["-S"]);
+    append_yes(&mut args, opts.yes);
+    xbps::run_elevated("xbps-install", &args, opts.verbose)?;
+    preview_cache::prewarm(opts.verbose);
+    Ok(())
+}
+
 fn update(opts: &GlobalOpts) -> Res<()> {
-    let mut flags = plain_args(&["-Suv"]);
+    let mut flags = plain_args(&["-uv"]);
     append_yes(&mut flags, opts.yes);
-    run_install_transaction(&flags, &[], opts)
+    run_install_transaction(&flags, &[], opts, TransactionKind::Update)
 }
 
 fn run_install_transaction(
     flags: &[String],
     packages: &[String],
     opts: &GlobalOpts,
+    kind: TransactionKind,
 ) -> Res<()> {
+    use std::io::IsTerminal;
+
     let Some(config) = prefetch::config_if_enabled(opts) else {
-        let args = concat_args(flags, packages);
+        let mut args = plain_args(&["-S"]);
+        args.extend(flags.iter().cloned());
+        args.extend(packages.iter().cloned());
         return xbps::run_elevated("xbps-install", &args, opts.verbose);
     };
 
@@ -307,9 +333,25 @@ fn run_install_transaction(
     append_yes(&mut sync_args, opts.yes);
     xbps::run_elevated("xbps-install", &sync_args, opts.verbose)?;
 
-    let plan = dry_run_plan(flags, packages, opts);
-    if !plan.is_empty() {
-        match prefetch::prefetch(&plan, &config, opts.verbose) {
+    let Some(plan) = dry_run_plan(flags, packages, opts) else {
+        let args = concat_args(flags, packages);
+        return xbps::run_elevated("xbps-install", &args, opts.verbose);
+    };
+    if plan.packages.is_empty()
+        && plan.output_empty
+        && kind == TransactionKind::Update
+    {
+        return Ok(());
+    }
+
+    let assume_yes =
+        opts.yes || plan.packages.is_empty() || !std::io::stdin().is_terminal();
+    if !confirm_plan(&plan, kind, assume_yes)? {
+        write_stdout(format_args!("[nil] aborted.\n"))?;
+        return Ok(());
+    }
+    if !plan.packages.is_empty() {
+        match prefetch::prefetch(&plan.packages, &config, opts.verbose) {
             Ok(()) => {}
             Err(err) if err.is_broken_pipe() => return Err(err),
             Err(err) => {
@@ -318,31 +360,76 @@ fn run_install_transaction(
         }
     }
 
-    let args = concat_args(flags, packages);
+    let mut final_flags = flags.to_vec();
+    final_flags.push("-y".to_string());
+    let args = concat_args(&final_flags, packages);
     xbps::run_elevated("xbps-install", &args, opts.verbose)
+}
+
+/// Shows the dry-run transaction and asks for confirmation before the
+/// aria2c prefetch stage; the final xbps-install call skips its own prompt
+/// once the user has answered.
+fn confirm_plan(
+    plan: &DryRunPlan,
+    kind: TransactionKind,
+    assume_yes: bool,
+) -> Res<bool> {
+    if assume_yes {
+        return Ok(true);
+    }
+    let label = match kind {
+        TransactionKind::Update => "updated",
+        TransactionKind::Install => "installed",
+    };
+    write_stdout(format_args!(
+        "[nil] {} packages will be {label}:\n",
+        plan.packages.len()
+    ))?;
+    write_stdout(format_args!("{}\n", plan.output.trim_end()))?;
+    // Prompt on stderr so it stays visible when stdout is piped.
+    eprint!("[nil] proceed? [Y/n] ");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(confirm_answer(&answer))
+}
+
+fn confirm_answer(answer: &str) -> bool {
+    let answer = answer.trim().to_ascii_lowercase();
+    !(answer == "n" || answer == "no")
+}
+
+struct DryRunPlan {
+    packages: Vec<TransactionPackage>,
+    output: String,
+    output_empty: bool,
 }
 
 fn dry_run_plan(
     flags: &[String],
     packages: &[String],
     opts: &GlobalOpts,
-) -> Vec<TransactionPackage> {
+) -> Option<DryRunPlan> {
     let mut args = plain_args(&["-n"]);
     args.extend(flags.iter().cloned());
     args.extend(packages.iter().cloned());
     match xbps::run_output("xbps-install", &args, opts.verbose) {
         Ok(output) => {
-            if opts.verbose && !output.trim().is_empty() {
+            let output_empty = output.trim().is_empty();
+            if opts.verbose && !output_empty {
                 eprintln!("[nil] dry-run output:\n{}", output.trim_end());
             }
-            xbps::parse_dry_run(&output)
+            Some(DryRunPlan {
+                packages: xbps::parse_dry_run(&output),
+                output: output.clone(),
+                output_empty,
+            })
         }
         Err(err) => {
             eprintln!(
                 "[nil] warning: dry-run failed, skipping prefetch: {}",
                 err.message
             );
-            Vec::new()
+            None
         }
     }
 }
@@ -479,5 +566,21 @@ fn concat_args(prefix: &[String], rest: &[String]) -> Vec<String> {
 fn append_yes(args: &mut Vec<String>, yes: bool) {
     if yes {
         args.push("-y".to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirm_answers_default_to_yes() {
+        assert!(confirm_answer(""));
+        assert!(confirm_answer("\n"));
+        assert!(confirm_answer("Y"));
+        assert!(confirm_answer(" yes "));
+        assert!(confirm_answer("huh?"));
+        assert!(!confirm_answer("n"));
+        assert!(!confirm_answer("NO\n"));
     }
 }

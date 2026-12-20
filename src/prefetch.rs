@@ -5,7 +5,7 @@ use std::{
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
-    process::{self, Stdio},
+    process,
 };
 
 use crate::{
@@ -164,14 +164,21 @@ pub fn prefetch(
     command.args(&args);
     if verbose {
         eprintln!("[nil] running: aria2c {}", args.join(" "));
-    } else {
-        command.stdout(Stdio::null()).stderr(Stdio::null());
     }
+    // Keep aria2c's stdio attached: it prints per-download progress and, on
+    // failure, the reason (404s, permission problems) which we would otherwise
+    // swallow.
     let status = command.status().map_err(|err| {
         NilError::usage(format!("failed to run aria2c: {err}"))
     })?;
     if !status.success() {
-        return Err(NilError::xbps_status("aria2c failed", status));
+        let code = status
+            .code()
+            .map_or_else(|| "?".to_string(), |code| code.to_string());
+        return Err(NilError::xbps_status(
+            format!("aria2c failed (exit {code}); see output above"),
+            status,
+        ));
     }
     remove_control_files(&config.cachedir, packages);
     Ok(())
@@ -187,16 +194,23 @@ fn aria2_args(jobs: u32, cachedir: &Path, list: &Path) -> Vec<String> {
         list.to_string_lossy().into_owned(),
         "--allow-overwrite=true".to_string(),
         "--auto-file-renaming=false".to_string(),
-        "--summary-interval=0".to_string(),
+        // Periodic per-download progress lines; the final results table is
+        // redundant with them and long for big transactions.
+        "--summary-interval=1".to_string(),
         "--console-log-level=warn".to_string(),
+        "--download-result=hide".to_string(),
     ]
 }
 
 fn remove_control_files(cachedir: &Path, packages: &[TransactionPackage]) {
+    let Ok(mut command) = elevate::elevated("rm") else {
+        return;
+    };
+    command.arg("-f");
     for package in packages {
-        let control = format!("{}.aria2", package.filename());
-        let _ = fs::remove_file(cachedir.join(control));
+        command.arg(cachedir.join(format!("{}.aria2", package.filename())));
     }
+    let _ = command.status();
 }
 
 struct TempList {

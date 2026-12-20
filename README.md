@@ -29,7 +29,8 @@ Run `nil --help` for the full command and alias list.
 ### Features
 
 - Interactive `fzf` multi-select with a name-only package list and a
-  colorized `xbps-query` preview pane
+  colorized preview pane; previews are served from a compact per-user cache
+  built from the local repository indexes (falling back to `xbps-query`)
 - Bare `nil` browses all packages with that preview pane, like `xs`
 - vpm-compatible commands and aliases (`install`, `devinstall`,
   `forceinstall`, `remove`, `autoremove`, `cleanup`, `sync`, `update`,
@@ -41,9 +42,14 @@ Run `nil --help` for the full command and alias list.
   - `--cachedir <dir>` / `NIL_CACHEDIR` (defaults to xbps config resolution,
     then `/var/cache/xbps`)
   - `-v, --verbose` shows commands, dry-run output, and aria2c output
+  - the dry-run package list is shown and confirmed (`[Y/n]`) before the
+    prefetch stage; the final `xbps-install` then runs with `-y` so xbps does
+    not ask again
+  - aria2c's per-download progress lines stay visible while prefetching
   - graceful fallback: if `aria2c` is missing or prefetch fails, the normal
     `xbps-install` transaction still runs
-- `--color=auto|yes|no` and `--no-color`; output piped to `head` exits cleanly
+- `--color=auto|yes|no` and `--no-color`; help, search, errors, and previews
+  are colorized on terminals, and output piped to `head` exits cleanly
 
 ### Dependencies
 
@@ -84,7 +90,12 @@ including root.
 
 - `NIL_FZF_OPTS` appends extra options to `FZF_DEFAULT_OPTS` for the `fzf`
   selection prompt.
-- `nil update` runs the prefetch flow after syncing repository indexes.
+- `nil update` syncs repository indexes once, then dry-runs without syncing
+  again; if nothing needs updating it stops without a second xbps call.
+  xbps only syncs on `-S` outside dry-runs, so a transaction never syncs more
+  than once.
+- Package previews are cached under `$XDG_CACHE_HOME/nil/` (or
+  `~/.cache/nil/`) and refreshed automatically when repository indexes change.
 - `addrepo` is intentionally not prefetched.
 - Prefetch is best effort: xbps still verifies package hashes against the
   signed repository index and re-fetches anything missing or corrupt.
