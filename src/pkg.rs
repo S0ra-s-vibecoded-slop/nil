@@ -1,6 +1,9 @@
 use std::fmt::Display;
 
-use crate::Res;
+use crate::{
+    NilError, Res,
+    colors::{BDIM, RED, RESET, YELLOW},
+};
 
 /// Patterns:
 /// installed:     [*] package-name-with-version description
@@ -12,17 +15,18 @@ pub struct Package {
     pub installed: bool,
 }
 
-use crate::colors::{BDIM, RED, RESET, YELLOW};
-
-const PARSE_FAIL: &str = "\
-[fatal] nil failed to parse xbps-query -Rs";
+const PARSE_FAIL: &str = "[fatal] nil failed to parse xbps-query -Rs";
 
 impl Package {
     pub fn new(package_str: &str) -> Res<Self> {
         let raw = package_str.trim().replacen('[', "", 1).replacen(']', "", 1);
         let mut raw = raw.split_whitespace();
-        let installed = raw.next().map(|s| s == "*").ok_or(PARSE_FAIL)?;
-        let name = raw.next().ok_or(PARSE_FAIL)?.to_string();
+        let installed = raw
+            .next()
+            .map(|s| s == "*")
+            .ok_or_else(|| NilError::xbps(PARSE_FAIL))?;
+        let name =
+            raw.next().ok_or_else(|| NilError::xbps(PARSE_FAIL))?.to_string();
         let description = raw.collect::<Vec<_>>().join(" ");
 
         Ok(Self { name, description, installed })
@@ -39,6 +43,12 @@ impl Display for Package {
             clamp_str(&self.description, 70)
         )
     }
+}
+
+pub fn sort_matches(packages: &mut [Package], term: &str) {
+    packages.sort_by_key(|package| {
+        (package.name != term, !package.name.contains(term), package.name.len())
+    });
 }
 
 fn clamp_str(s: &str, max_len: usize) -> String {

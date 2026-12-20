@@ -1,8 +1,15 @@
 [package]
-name = "nil-query"
+name = "nil"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+
+[[bin]]
+name = "nil"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
 
 [profile.release]
 opt-level = "z"
