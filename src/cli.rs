@@ -6,6 +6,7 @@ pub const HELP: &str = "\
 nil - a little wrapper for xbps
 
 Usage:
+  nil [OPTIONS]                      Search all packages and install selection
   nil [OPTIONS] <package...>         Search and install packages
   nil [OPTIONS] <command> [args...]
   nil -- <xbps-command> [args...]    Relay to xbps-<command>
@@ -16,6 +17,8 @@ Options:
       --no-prefetch     Skip aria2c prefetch stage
       --cachedir <dir>  Package cache directory
   -v, --verbose         Show dry-run output, aria2 output, commands
+      --color=<when>    Colorize output: auto|yes|no (default auto)
+      --no-color        Disable colorized output
   -h, --help            Show this help
       --version         Show version
 
@@ -53,6 +56,7 @@ Commands:
 
 Anything else is treated as `nil install <args>`.
 Examples:
+  nil                              # browse all packages
   nil vim
   nil --jobs 4 install vim
   nil -- query -Rs vim
@@ -61,6 +65,8 @@ Examples:
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
+    InstallAll,
+    Preview { package: String },
     Install { terms: Vec<String> },
     DevInstall { terms: Vec<String> },
     ForceInstall { terms: Vec<String> },
@@ -89,6 +95,33 @@ pub enum Command {
     Version,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ColorMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl ColorMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "yes" => Some(Self::Always),
+            "no" => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    pub fn enabled(self, is_terminal: bool) -> bool {
+        match self {
+            Self::Auto => is_terminal,
+            Self::Always => true,
+            Self::Never => false,
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct GlobalOpts {
     pub yes: bool,
@@ -96,6 +129,7 @@ pub struct GlobalOpts {
     pub no_prefetch: bool,
     pub jobs: Option<u32>,
     pub cachedir: Option<PathBuf>,
+    pub color: ColorMode,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -112,10 +146,7 @@ enum FlagEffect {
 }
 
 pub fn parse(args: &[String]) -> Res<Parsed> {
-    if args.is_empty() {
-        return Err(argument_required());
-    }
-    if args[0] == "--" {
+    if args.first().is_some_and(|arg| arg == "--") {
         return parse_passthrough(&args[1..]);
     }
 
@@ -125,7 +156,7 @@ pub fn parse(args: &[String]) -> Res<Parsed> {
         return Ok(Parsed { command, opts });
     }
     if index >= args.len() {
-        return Err(argument_required());
+        return Ok(Parsed { command: Command::InstallAll, opts });
     }
     if args[index + 1..].iter().any(|arg| arg == "-h" || arg == "--help") {
         return Ok(Parsed { command: Command::Help, opts });
@@ -175,6 +206,15 @@ fn consume_flag(
             opts.no_prefetch = true;
             Ok(FlagEffect::Consumed(1))
         }
+        "--no-color" => {
+            opts.color = ColorMode::Never;
+            Ok(FlagEffect::Consumed(1))
+        }
+        "--color" => {
+            let value = flag_value(args, index, arg)?;
+            opts.color = parse_color(value, arg)?;
+            Ok(FlagEffect::Consumed(2))
+        }
         "-h" | "--help" => Ok(FlagEffect::Help),
         "--version" => Ok(FlagEffect::Version),
         "-j" | "--jobs" => {
@@ -198,6 +238,10 @@ fn parse_long_flag(arg: &str, opts: &mut GlobalOpts) -> Res<FlagEffect> {
     }
     if let Some(value) = arg.strip_prefix("--cachedir=") {
         opts.cachedir = Some(parse_cachedir(value, "--cachedir")?);
+        return Ok(FlagEffect::Consumed(1));
+    }
+    if let Some(value) = arg.strip_prefix("--color=") {
+        opts.color = parse_color(value, "--color")?;
         return Ok(FlagEffect::Consumed(1));
     }
     if arg.starts_with('-') {
@@ -231,6 +275,46 @@ fn parse_cachedir(value: &str, flag: &str) -> Res<PathBuf> {
     Ok(PathBuf::from(value))
 }
 
+fn parse_color(value: &str, flag: &str) -> Res<ColorMode> {
+    ColorMode::parse(value).ok_or_else(|| {
+        NilError::usage(format!(
+            "invalid value for {flag}: {value} (expected auto, yes, or no)"
+        ))
+    })
+}
+
+pub fn scan_color_mode(args: &[String]) -> ColorMode {
+    let mut mode = ColorMode::Auto;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--no-color" {
+            mode = ColorMode::Never;
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--color=") {
+            if let Some(parsed) = ColorMode::parse(value) {
+                mode = parsed;
+            }
+            index += 1;
+        } else if arg == "--color" {
+            if let Some(parsed) =
+                args.get(index + 1).and_then(|value| ColorMode::parse(value))
+            {
+                mode = parsed;
+                index += 2;
+            } else {
+                index += 1;
+            }
+        } else {
+            index += 1;
+        }
+    }
+    mode
+}
+
 fn parse_command(
     args: &[String],
     index: usize,
@@ -239,6 +323,9 @@ fn parse_command(
     let name = &args[index];
     let rest = &args[index + 1..];
     let command = match name.as_str() {
+        "__preview" => Command::Preview {
+            package: parse_one_flags(rest, opts, name, "package")?,
+        },
         "install" | "i" => {
             Command::Install { terms: parse_install_terms(rest, opts, name)? }
         }
@@ -456,10 +543,6 @@ fn unknown_option(name: &str, option: &str) -> NilError {
     ))
 }
 
-fn argument_required() -> NilError {
-    NilError::usage("argument required\nRun `nil --help` for usage.")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,6 +551,18 @@ mod tests {
         let owned =
             args.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
         parse(&owned)
+    }
+
+    #[test]
+    fn no_args_installs_from_all_packages() {
+        let parsed = parse_strs(&[]).unwrap();
+        assert_eq!(parsed.command, Command::InstallAll);
+        assert_eq!(parsed.opts, GlobalOpts::default());
+
+        let flagged = parse_strs(&["--jobs", "4", "-v"]).unwrap();
+        assert_eq!(flagged.command, Command::InstallAll);
+        assert_eq!(flagged.opts.jobs, Some(4));
+        assert!(flagged.opts.verbose);
     }
 
     #[test]
@@ -561,6 +656,18 @@ mod tests {
     #[test]
     fn invalid_jobs_is_rejected() {
         let err = parse_strs(&["--jobs", "nope", "sl"]).unwrap_err();
+        assert_eq!(err.exit_code, 1);
+    }
+
+    #[test]
+    fn color_flags_parse() {
+        let never = parse_strs(&["--color=no", "sl"]).unwrap();
+        assert_eq!(never.opts.color, ColorMode::Never);
+        let always = parse_strs(&["--color", "yes", "sl"]).unwrap();
+        assert_eq!(always.opts.color, ColorMode::Always);
+        let auto = parse_strs(&["sl", "--color=auto"]).unwrap();
+        assert_eq!(auto.opts.color, ColorMode::Auto);
+        let err = parse_strs(&["--color=maybe", "sl"]).unwrap_err();
         assert_eq!(err.exit_code, 1);
     }
 }

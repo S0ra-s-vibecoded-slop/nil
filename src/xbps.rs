@@ -125,10 +125,22 @@ fn run_command(mut command: Command, program: &str) -> Res<()> {
 }
 
 fn ensure_success(program: &str, status: ExitStatus) -> Res<()> {
-    if status.success() {
+    if status.success() || is_sigpipe(status) {
         return Ok(());
     }
     Err(NilError::xbps_status(format!("{program} failed"), status))
+}
+
+#[cfg(unix)]
+fn is_sigpipe(status: ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+
+    status.signal() == Some(libc::SIGPIPE)
+}
+
+#[cfg(not(unix))]
+fn is_sigpipe(_status: ExitStatus) -> bool {
+    false
 }
 
 #[cfg(test)]

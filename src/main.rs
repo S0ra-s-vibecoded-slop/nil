@@ -19,6 +19,7 @@ mod elevate;
 mod fzf;
 mod pkg;
 mod prefetch;
+mod preview;
 mod xbps;
 
 use colors::{RED, RESET};
@@ -49,6 +50,16 @@ impl NilError {
             .filter(|&code| code != 0)
             .unwrap_or(3);
         Self { exit_code, message: message.into() }
+    }
+
+    #[must_use]
+    pub fn broken_pipe() -> Self {
+        Self { exit_code: 0, message: String::new() }
+    }
+
+    #[must_use]
+    pub fn is_broken_pipe(&self) -> bool {
+        self.exit_code == 0
     }
 }
 
@@ -82,44 +93,67 @@ enum InstallMode {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    use std::io::IsTerminal;
+
+    let args = args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let parsed = cli::parse(&args);
+    let color_stderr = match &parsed {
+        Ok(parsed) => {
+            parsed.opts.color.enabled(std::io::stderr().is_terminal())
+        }
+        Err(_) => {
+            cli::scan_color_mode(&args).enabled(std::io::stderr().is_terminal())
+        }
+    };
+    let result = match parsed {
+        Ok(parsed) => {
+            let color_stdout =
+                parsed.opts.color.enabled(std::io::stdout().is_terminal());
+            run(parsed, color_stdout)
+        }
+        Err(err) => Err(err),
+    };
+
+    match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(err) if err.is_broken_pipe() => ExitCode::SUCCESS,
         Err(err) => {
             for line in err.message.lines() {
-                eprintln!("[{RED}fatal{RESET}] {line}");
+                if color_stderr {
+                    eprintln!("[{RED}fatal{RESET}] {line}");
+                } else {
+                    eprintln!("[fatal] {line}");
+                }
             }
             ExitCode::from(err.exit_code)
         }
     }
 }
 
-fn run() -> Res<()> {
-    let args = args_os()
-        .skip(1)
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    let parsed = cli::parse(&args)?;
-    dispatch(parsed.command, &parsed.opts)
+fn run(parsed: cli::Parsed, color: bool) -> Res<()> {
+    let cli::Parsed { command, opts } = parsed;
+    dispatch(command, &opts, color)
 }
 
-fn dispatch(command: Command, opts: &GlobalOpts) -> Res<()> {
+fn dispatch(command: Command, opts: &GlobalOpts, color: bool) -> Res<()> {
     match command {
-        Command::Help => {
-            print!("{}", cli::HELP);
-            Ok(())
-        }
+        Command::Help => write_stdout(format_args!("{}", cli::HELP)),
         Command::Version => {
-            println!("nil {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
+            write_stdout(format_args!("nil {}\n", env!("CARGO_PKG_VERSION")))
         }
+        Command::InstallAll => install_all(opts, color),
+        Command::Preview { package } => preview_package(&package, color),
         Command::Install { terms } => {
-            install(&terms, InstallMode::Normal, opts)
+            install(&terms, InstallMode::Normal, opts, color)
         }
         Command::DevInstall { terms } => {
-            install(&terms, InstallMode::Devel, opts)
+            install(&terms, InstallMode::Devel, opts, color)
         }
         Command::ForceInstall { terms } => {
-            install(&terms, InstallMode::Force, opts)
+            install(&terms, InstallMode::Force, opts, color)
         }
         Command::Remove { packages } => xbps::run_elevated(
             "xbps-remove",
@@ -152,7 +186,7 @@ fn dispatch(command: Command, opts: &GlobalOpts) -> Res<()> {
             xbps::run_elevated("xbps-install", &args, opts.verbose)
         }
         Command::Update => update(opts),
-        Command::Search { terms } => search(&terms),
+        Command::Search { terms } => search(&terms, color),
         Command::SearchFile { file } => xbps::run(
             "xbps-query",
             &with_args(&["-o"], [format!("*/{file}")]),
@@ -203,12 +237,32 @@ fn dispatch(command: Command, opts: &GlobalOpts) -> Res<()> {
     }
 }
 
-fn install(terms: &[String], mode: InstallMode, opts: &GlobalOpts) -> Res<()> {
+fn install(
+    terms: &[String],
+    mode: InstallMode,
+    opts: &GlobalOpts,
+    color: bool,
+) -> Res<()> {
     elevate::root_guard()?;
     let packages = collect_candidates(terms)?;
-    let selected = fzf::select(&packages)?;
+    select_and_install(&packages, mode, opts, color)
+}
+
+fn install_all(opts: &GlobalOpts, color: bool) -> Res<()> {
+    elevate::root_guard()?;
+    let packages = xbps::search("")?;
+    select_and_install(&packages, InstallMode::Normal, opts, color)
+}
+
+fn select_and_install(
+    packages: &[Package],
+    mode: InstallMode,
+    opts: &GlobalOpts,
+    color: bool,
+) -> Res<()> {
+    let selected = fzf::select(packages, color)?;
     if selected.is_empty() {
-        println!("No operations to be done.");
+        write_stdout(format_args!("No operations to be done.\n"))?;
         return Ok(());
     }
 
@@ -224,6 +278,13 @@ fn install(terms: &[String], mode: InstallMode, opts: &GlobalOpts) -> Res<()> {
     }
     append_yes(&mut flags, opts.yes);
     run_install_transaction(&flags, &selected, opts)
+}
+
+fn preview_package(package: &str, color: bool) -> Res<()> {
+    let args = with_args(&["-R", "-v"], [package.to_string()]);
+    let output = xbps::run_output("xbps-query", &args, false)?;
+    let rendered = preview::colorize(&output, color);
+    write_stdout(format_args!("{rendered}"))
 }
 
 fn update(opts: &GlobalOpts) -> Res<()> {
@@ -247,10 +308,14 @@ fn run_install_transaction(
     xbps::run_elevated("xbps-install", &sync_args, opts.verbose)?;
 
     let plan = dry_run_plan(flags, packages, opts);
-    if !plan.is_empty()
-        && let Err(err) = prefetch::prefetch(&plan, &config, opts.verbose)
-    {
-        eprintln!("[nil] warning: prefetch failed: {}", err.message);
+    if !plan.is_empty() {
+        match prefetch::prefetch(&plan, &config, opts.verbose) {
+            Ok(()) => {}
+            Err(err) if err.is_broken_pipe() => return Err(err),
+            Err(err) => {
+                eprintln!("[nil] warning: prefetch failed: {}", err.message);
+            }
+        }
     }
 
     let args = concat_args(flags, packages);
@@ -293,12 +358,12 @@ fn add_repo(package: String, opts: &GlobalOpts) -> Res<()> {
     xbps::run_elevated("xbps-install", &sync_args, opts.verbose)
 }
 
-fn search(terms: &[String]) -> Res<()> {
+fn search(terms: &[String], color: bool) -> Res<()> {
     for term in terms {
         let mut packages = xbps::search(term)?;
         truncate_and_sort(&mut packages, term);
         for package in &packages {
-            println!("{package}");
+            write_stdout(format_args!("{}\n", package.render(color)))?;
         }
     }
     Ok(())
@@ -306,8 +371,20 @@ fn search(terms: &[String]) -> Res<()> {
 
 fn repo_list(opts: &GlobalOpts) -> Res<()> {
     xbps::run("xbps-query", &plain_args(&["-L"]), opts.verbose)?;
-    println!("Add a repository with: nil addrepo <pkg>");
-    Ok(())
+    write_stdout(format_args!("Add a repository with: nil addrepo <pkg>\n"))
+}
+
+pub(crate) fn write_stdout(args: fmt::Arguments<'_>) -> Res<()> {
+    use std::io::{ErrorKind, Write};
+
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_fmt(args).and_then(|()| stdout.flush()).map_err(|err| {
+        if err.kind() == ErrorKind::BrokenPipe {
+            NilError::broken_pipe()
+        } else {
+            NilError::usage(format!("failed to write to stdout: {err}"))
+        }
+    })
 }
 
 fn what_provides(file: String, opts: &GlobalOpts) -> Res<()> {

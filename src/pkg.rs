@@ -33,15 +33,32 @@ impl Package {
     }
 }
 
+impl Package {
+    pub fn render_name(&self, color: bool) -> String {
+        if color {
+            format!("{YELLOW}{}{RESET}", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+
+    pub fn render(&self, color: bool) -> String {
+        let flag = if self.installed { "*" } else { "-" };
+        let description = clamp_str(&self.description, 70);
+        if color {
+            format!(
+                "[{RED}{flag}{RESET}] {YELLOW}{:<40}{RESET}{BDIM}{description}{RESET}",
+                self.name
+            )
+        } else {
+            format!("[{flag}] {:<40}{description}", self.name)
+        }
+    }
+}
+
 impl Display for Package {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "[{RED}{}{RESET}] {YELLOW}{:<40}{RESET}{BDIM}{}{RESET}",
-            if self.installed { "*" } else { "-" },
-            self.name,
-            clamp_str(&self.description, 70)
-        )
+        f.write_str(&self.render(true))
     }
 }
 
@@ -58,5 +75,49 @@ fn clamp_str(s: &str, max_len: usize) -> String {
         format!("{}...", &s[..max_len - 3])
     } else {
         s[..max_len.min(s.len())].to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_installed_and_remote_lines() {
+        let installed = Package::new("[*] 7zip-26.06_1 File archiver").unwrap();
+        assert!(installed.installed);
+        assert_eq!(installed.name, "7zip-26.06_1");
+        assert_eq!(installed.description, "File archiver");
+
+        let remote = Package::new("[-] sl-5.05_1 Steam locomotive").unwrap();
+        assert!(!remote.installed);
+        assert_eq!(remote.name, "sl-5.05_1");
+    }
+
+    #[test]
+    fn render_name_respects_color_flag() {
+        let package = Package {
+            name: "foo-1.0_1".into(),
+            description: "bar".into(),
+            installed: false,
+        };
+        assert_eq!(package.render_name(false), "foo-1.0_1");
+        assert_eq!(
+            package.render_name(true),
+            format!("{YELLOW}foo-1.0_1{RESET}")
+        );
+    }
+
+    #[test]
+    fn render_respects_color_flag() {
+        let package = Package {
+            name: "foo".into(),
+            description: "bar".into(),
+            installed: false,
+        };
+        let colored = package.render(true);
+        assert!(colored.contains("\x1b[31m"));
+        let plain = package.render(false);
+        assert_eq!(plain, format!("[-] {:<40}bar", "foo"));
     }
 }

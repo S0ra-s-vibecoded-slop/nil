@@ -2,6 +2,7 @@ use std::{
     env,
     fmt::Write as _,
     io::{ErrorKind, Write},
+    path::Path,
     process::{Command, Stdio},
 };
 
@@ -9,10 +10,16 @@ use crate::{NilError, Res, pkg::Package};
 
 const FZF_ARGS: &[&str] =
     &["-m", "--ansi", "--delimiter=\t", "--with-nth=1", "--accept-nth=2"];
+const FZF_PREVIEW_WINDOW: &str = "--preview-window=right:66%:wrap";
 
-pub fn select(packages: &[Package]) -> Res<Vec<String>> {
+pub fn select(packages: &[Package], color: bool) -> Res<Vec<String>> {
+    let preview = preview_command(color)?;
     let mut command = Command::new("fzf");
-    command.args(FZF_ARGS).stdin(Stdio::piped()).stdout(Stdio::piped());
+    command
+        .args(FZF_ARGS)
+        .args(["--preview", preview.as_str(), FZF_PREVIEW_WINDOW])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
     apply_options(&mut command);
 
     let mut child = command
@@ -20,7 +27,7 @@ pub fn select(packages: &[Package]) -> Res<Vec<String>> {
         .map_err(|err| NilError::usage(format!("failed to run fzf: {err}")))?;
     let mut input = String::new();
     for package in packages {
-        writeln!(input, "{package}\t{}", package.name)
+        writeln!(input, "{}\t{}", package.render_name(color), package.name)
             .expect("writing to String cannot fail");
     }
     if let Some(mut stdin) = child.stdin.take()
@@ -50,6 +57,19 @@ fn parse_selection(stdout: &str) -> Vec<String> {
         .collect()
 }
 
+fn preview_command(color: bool) -> Res<String> {
+    let exe = env::current_exe().map_err(|err| {
+        NilError::usage(format!("failed to locate nil executable: {err}"))
+    })?;
+    let mode = if color { "yes" } else { "no" };
+    Ok(format!("{} __preview --color={mode} {{2}}", shell_quote(&exe)))
+}
+
+fn shell_quote(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 fn apply_options(command: &mut Command) {
     let Ok(extra) = env::var("NIL_FZF_OPTS") else {
         return;
@@ -60,4 +80,24 @@ fn apply_options(command: &mut Command) {
     let base = env::var("FZF_DEFAULT_OPTS").unwrap_or_default();
     let combined = format!("{} {}", base.trim(), extra.trim());
     command.env("FZF_DEFAULT_OPTS", combined.trim());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_selected_names() {
+        let names = parse_selection("vim\n  nano  \n\n");
+        assert_eq!(names, vec!["vim".to_string(), "nano".to_string()]);
+        assert_eq!(parse_selection("").len(), 0);
+    }
+
+    #[test]
+    fn shell_quotes_single_quotes() {
+        assert_eq!(
+            shell_quote(Path::new("/tmp/it's/nil")),
+            "'/tmp/it'\\''s/nil'"
+        );
+    }
 }

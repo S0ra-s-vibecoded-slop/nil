@@ -153,11 +153,11 @@ pub fn prefetch(
     if packages.is_empty() {
         return Ok(());
     }
-    println!(
-        "[nil] prefetching {} packages (jobs={})",
+    crate::write_stdout(format_args!(
+        "[nil] prefetching {} packages (jobs={})\n",
         packages.len(),
         config.jobs
-    );
+    ))?;
     let list = TempList::new(packages)?;
     let args = aria2_args(config.jobs, &config.cachedir, &list.path);
     let mut command = elevate::elevated("aria2c")?;
