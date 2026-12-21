@@ -5,10 +5,25 @@ use super::{
     flags::parse_leading_flags,
     types::{ColorMode, Command, GlobalOpts, Parsed},
 };
+use std::ffi::OsString;
+
+/// Parses the raw command line. Passthrough arguments stay as `OsString`, so a
+/// path with bytes no UTF-8 conversion survives reaches xbps unchanged.
+pub fn parse_args(args: &[OsString]) -> Res<Parsed> {
+    if args.first().is_some_and(|arg| arg.as_os_str() == "--") {
+        return parse_passthrough(&args[1..]);
+    }
+    let args = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    parse(&args)
+}
 
 pub fn parse(args: &[String]) -> Res<Parsed> {
     if args.first().is_some_and(|arg| arg == "--") {
-        return parse_passthrough(&args[1..]);
+        let owned = args[1..].iter().map(OsString::from).collect::<Vec<_>>();
+        return parse_passthrough(&owned);
     }
 
     let mut opts = GlobalOpts::default();
@@ -19,10 +34,14 @@ pub fn parse(args: &[String]) -> Res<Parsed> {
     if index >= args.len() {
         return Ok(Parsed { command: Command::InstallAll, opts });
     }
-    if args[index + 1..].iter().any(|arg| arg == "-h" || arg == "--help") {
+    let rest = &args[index + 1..];
+    if rest.iter().any(|arg| arg == "-h" || arg == "--help") {
+        // Keep the color flags given after the command for the help output.
+        opts.color = apply_color_mode(rest, opts.color);
         return Ok(Parsed { command: Command::Help, opts });
     }
-    if args[index + 1..].iter().any(|arg| arg == "--version") {
+    if rest.iter().any(|arg| arg == "--version") {
+        opts.color = apply_color_mode(rest, opts.color);
         return Ok(Parsed { command: Command::Version, opts });
     }
 
@@ -31,7 +50,10 @@ pub fn parse(args: &[String]) -> Res<Parsed> {
 }
 
 pub fn scan_color_mode(args: &[String]) -> ColorMode {
-    let mut mode = ColorMode::Auto;
+    apply_color_mode(args, ColorMode::Auto)
+}
+
+fn apply_color_mode(args: &[String], mut mode: ColorMode) -> ColorMode {
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -137,6 +159,27 @@ mod tests {
     }
 
     #[test]
+    fn passthrough_keeps_non_utf8_arguments() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw = [
+            OsString::from("--"),
+            OsString::from("query"),
+            OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', b'\xff']),
+        ];
+        let parsed = parse_args(&raw).unwrap();
+        assert_eq!(
+            parsed.command,
+            Command::Passthrough {
+                subcommand: "query".into(),
+                args: vec![OsString::from_vec(vec![
+                    b'/', b't', b'm', b'p', b'/', b'\xff'
+                ])],
+            }
+        );
+    }
+
+    #[test]
     fn passthrough_requires_subcommand() {
         let err = parse_strs(&["--"]).unwrap_err();
         assert_eq!(err.exit_code, 1);
@@ -190,5 +233,25 @@ mod tests {
         assert_eq!(auto.opts.color, ColorMode::Auto);
         let err = parse_strs(&["--color=maybe", "sl"]).unwrap_err();
         assert_eq!(err.exit_code, 1);
+    }
+
+    #[test]
+    fn help_keeps_trailing_color_flags() {
+        let after = parse_strs(&["install", "--no-color", "--help"]).unwrap();
+        assert_eq!(after.command, Command::Help);
+        assert_eq!(after.opts.color, ColorMode::Never);
+
+        let before = parse_strs(&["--no-color", "install", "--help"]).unwrap();
+        assert_eq!(before.command, Command::Help);
+        assert_eq!(before.opts.color, ColorMode::Never);
+
+        let value =
+            parse_strs(&["install", "--color", "no", "--help"]).unwrap();
+        assert_eq!(value.opts.color, ColorMode::Never);
+
+        let version =
+            parse_strs(&["install", "--no-color", "--version"]).unwrap();
+        assert_eq!(version.command, Command::Version);
+        assert_eq!(version.opts.color, ColorMode::Never);
     }
 }

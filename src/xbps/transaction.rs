@@ -5,14 +5,20 @@ use std::{
 
 use super::run_output;
 
-/// Transaction actions that xbps dry-runs can report for a package we would
-/// download; anything else (remove, configure, ...) is skipped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Transaction actions xbps dry-runs can report. The first four fetch a
+/// binary archive; the rest only touch packages already on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Install,
     Update,
     Reinstall,
     Downgrade,
+    Remove,
+    Configure,
+    Hold,
+    Download,
+    /// Anything a newer xbps adds later, printed as it came.
+    Other(String),
 }
 
 impl Display for Action {
@@ -22,18 +28,27 @@ impl Display for Action {
             Self::Update => "update",
             Self::Reinstall => "reinstall",
             Self::Downgrade => "downgrade",
+            Self::Remove => "remove",
+            Self::Configure => "configure",
+            Self::Hold => "hold",
+            Self::Download => "download",
+            Self::Other(word) => word,
         };
         f.write_str(word)
     }
 }
 
-fn parse_action(word: &str) -> Option<Action> {
+fn parse_action(word: &str) -> Action {
     match word {
-        "install" => Some(Action::Install),
-        "update" => Some(Action::Update),
-        "reinstall" => Some(Action::Reinstall),
-        "downgrade" => Some(Action::Downgrade),
-        _ => None,
+        "install" => Action::Install,
+        "update" => Action::Update,
+        "reinstall" => Action::Reinstall,
+        "downgrade" => Action::Downgrade,
+        "remove" => Action::Remove,
+        "configure" => Action::Configure,
+        "hold" => Action::Hold,
+        "download" => Action::Download,
+        other => Action::Other(other.to_string()),
     }
 }
 
@@ -71,8 +86,25 @@ impl TransactionPackage {
     pub fn signature_url(&self) -> String {
         format!("{}.sig2", self.url())
     }
+
+    /// Whether the package comes from a remote repository we can fetch from.
+    pub fn remote(&self) -> bool {
+        self.repo.starts_with("http://") || self.repo.starts_with("https://")
+    }
+
+    /// xbps fetches a binary for every action but remove, configure, and hold,
+    /// and only from a remote repository.
+    pub fn downloads(&self) -> bool {
+        !matches!(
+            self.action,
+            Action::Remove | Action::Configure | Action::Hold
+        ) && self.remote()
+    }
 }
 
+/// Parses every dry-run line, keeping removals and local-repository packages so
+/// the confirmation shows the whole transaction. `TransactionPackage::downloads`
+/// filters the prefetch list.
 pub fn parse_dry_run(output: &str) -> Vec<TransactionPackage> {
     output.lines().filter_map(parse_dry_run_line).collect()
 }
@@ -84,13 +116,9 @@ fn parse_dry_run_line(line: &str) -> Option<TransactionPackage> {
     else {
         return None;
     };
-    let action = parse_action(action)?;
-    if !(repo.starts_with("http://") || repo.starts_with("https://")) {
-        return None;
-    }
     Some(TransactionPackage {
         pkgver: (*pkgver).to_string(),
-        action,
+        action: parse_action(action),
         arch: (*arch).to_string(),
         repo: (*repo).to_string(),
         installed_size: installed_size.parse().unwrap_or(0),
@@ -173,14 +201,48 @@ vim-9.1_1 reinstall x86_64 https://example.org/repo/ 30 40";
     }
 
     #[test]
-    fn skips_unknown_actions_and_bad_lines() {
+    fn keeps_every_action_and_local_repository() {
         let output = "\
 foo-1.0_1 remove x86_64 https://example.org/repo 10 20
 foo-1.0_1 configure x86_64 https://example.org/repo 10 20
-foo-1.0_1 install x86_64 file:///local/repo 10 20
-garbage
-bar-1.0_1 install x86_64 https://example.org/repo 10 20 extra";
-        assert_eq!(parse_dry_run(output), Vec::<TransactionPackage>::new());
+bar-1.0_1 install x86_64 /var/hostdir/binpackages 10 20
+baz-1.0_1 install x86_64 - 10 20
+qux-1.0_1 install x86_64 https://example.org/repo 10 20 extra
+garbage";
+        let packages = parse_dry_run(output);
+        // Malformed lines are the only ones dropped.
+        assert_eq!(packages.len(), 4);
+        assert_eq!(packages[0].action, Action::Remove);
+        assert_eq!(packages[1].action, Action::Configure);
+        assert_eq!(packages[2].repo, "/var/hostdir/binpackages");
+        assert_eq!(packages[3].repo, "-");
+    }
+
+    #[test]
+    fn downloads_only_remote_binaries() {
+        let packages = parse_dry_run(
+            "\
+sl-5.05_1 install x86_64 https://example.org/repo 10 20
+vim-9.1_1 update x86_64 https://example.org/repo 10 20
+zstd-1.6_1 remove x86_64 https://example.org/repo 10 20
+sl-5.05_1 configure x86_64 https://example.org/repo 10 20
+sl-5.05_1 install x86_64 /var/hostdir/binpackages 10 20",
+        );
+        let downloading =
+            packages.iter().filter(|package| package.downloads()).count();
+        assert_eq!(downloading, 2);
+        assert!(
+            packages
+                .iter()
+                .all(|package| package.action != Action::Other(String::new()))
+        );
+    }
+
+    #[test]
+    fn keeps_unknown_actions_verbatim() {
+        let packages = parse_dry_run("foo-1.0_1 wobble x86_64 - 10 20");
+        assert_eq!(packages[0].action, Action::Other("wobble".into()));
+        assert_eq!(packages[0].action.to_string(), "wobble");
     }
 
     #[test]

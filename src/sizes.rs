@@ -5,6 +5,7 @@ use std::{
 
 use crate::{
     plist::{self, Value},
+    prefetch::package_cached,
     preview_cache::humanize_number,
     xbps::{Action, TransactionPackage, split_pkgver},
 };
@@ -35,15 +36,17 @@ pub(crate) fn measure(
     rootdir: &Path,
     verbose: bool,
 ) -> TransactionSizes {
-    let installed = if packages.iter().any(|p| replaces_installed(p.action)) {
+    let installed = if packages.iter().any(|p| credits_pkgdb(&p.action)) {
         read_pkgdb(rootdir, verbose)
     } else {
         HashMap::new()
     };
-    let is_cached = |package: &TransactionPackage| {
-        cachedir.join(package.filename()).is_file()
-    };
-    compute_sizes(packages, is_cached, &installed, disk_available(rootdir))
+    compute_sizes(
+        packages,
+        |package| package_cached(cachedir, package),
+        &installed,
+        disk_available(rootdir),
+    )
 }
 
 impl TransactionSizes {
@@ -67,11 +70,10 @@ impl TransactionSizes {
     }
 }
 
-// xbps only credits the old installed size when an update rewrites a
-// package without preserving its files; installs, reinstalls, and preserved
-// updates count the full new installed size.
-fn replaces_installed(action: Action) -> bool {
-    matches!(action, Action::Update | Action::Downgrade)
+// xbps reads the installed size from the pkgdb for removals, and for updates
+// that do not preserve the files they replace.
+fn credits_pkgdb(action: &Action) -> bool {
+    matches!(action, Action::Remove | Action::Update | Action::Downgrade)
 }
 
 fn compute_sizes(
@@ -84,18 +86,28 @@ fn compute_sizes(
     let mut new_installed = 0_u64;
     let mut old_installed = 0_u64;
     for package in packages {
-        if !is_cached(package) {
+        if package.downloads() && !is_cached(package) {
             download = download
                 .saturating_add(package.download_size)
                 .saturating_add(DOWNLOAD_OVERHEAD);
         }
-        new_installed = new_installed.saturating_add(package.installed_size);
-        if !replaces_installed(package.action) {
-            continue;
+        // Removals, holds, and configures only take space from the old package.
+        if !matches!(
+            package.action,
+            Action::Remove | Action::Hold | Action::Configure
+        ) {
+            new_installed =
+                new_installed.saturating_add(package.installed_size);
         }
         let name = split_pkgver(&package.pkgver)
             .map_or(package.pkgver.as_str(), |(name, _)| name);
-        if let Some(old) = installed.get(name).filter(|old| !old.preserve) {
+        let preserved = installed.get(name).is_some_and(|old| old.preserve);
+        let credits = match package.action {
+            Action::Remove => true,
+            Action::Update | Action::Downgrade => !preserved,
+            _ => false,
+        };
+        if credits && let Some(old) = installed.get(name) {
             old_installed = old_installed.saturating_add(old.installed_size);
         }
     }
@@ -296,6 +308,22 @@ mod tests {
             0,
         );
         assert_eq!((reinstall.required, reinstall.freed), (20, 0));
+    }
+
+    #[test]
+    fn removals_credit_the_old_installed_size() {
+        let packages = [
+            package("sl-5.06_1", "install", 20, 10),
+            package("vim-9.2_1", "remove", 50, 0),
+        ];
+        let sizes = compute_sizes(
+            &packages,
+            |_| true,
+            &installed(&[("vim", 50, false)]),
+            0,
+        );
+        // The removal's size comes from the pkgdb, not the transaction.
+        assert_eq!((sizes.download, sizes.required, sizes.freed), (0, 0, 30));
     }
 
     #[test]

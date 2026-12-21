@@ -38,14 +38,39 @@ pub fn select(packages: &[Package], color: bool) -> Res<Vec<String>> {
     }
 
     let output = child.wait_with_output()?;
-    if output.status.code() == Some(130) || output.stdout.is_empty() {
+    selection(
+        output.status.code(),
+        &output.stdout,
+        &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+/// fzf exits 0 with the selection, 1 when nothing matched, and 130 when the
+/// user cancelled. Anything else is a real failure, even with empty output.
+fn selection(
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &str,
+) -> Res<Vec<String>> {
+    if code != Some(0) {
+        if code == Some(1) || code == Some(130) {
+            return Ok(Vec::new());
+        }
+        let detail = stderr.trim();
+        let reason = if detail.is_empty() {
+            code.map_or_else(|| "?".to_string(), |code| code.to_string())
+        } else {
+            detail.to_string()
+        };
+        return Err(NilError::usage(format!("fzf failed: {reason}")));
+    }
+    if stdout.is_empty() {
         return Ok(Vec::new());
     }
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(NilError::usage(format!("fzf failed: {}", stderr.trim())));
-    }
-    Ok(parse_selection(&String::from_utf8(output.stdout)?))
+    let text = std::str::from_utf8(stdout).map_err(|err| {
+        NilError::usage(format!("fzf printed invalid UTF-8: {err}"))
+    })?;
+    Ok(parse_selection(text))
 }
 
 fn parse_selection(stdout: &str) -> Vec<String> {
@@ -91,6 +116,28 @@ mod tests {
         let names = parse_selection("vim\n  nano  \n\n");
         assert_eq!(names, vec!["vim".to_string(), "nano".to_string()]);
         assert_eq!(parse_selection("").len(), 0);
+    }
+
+    #[test]
+    fn separates_picker_failures_from_cancellation() {
+        let err = selection(Some(2), b"", "unknown option").unwrap_err();
+        assert!(err.message.contains("unknown option"), "{}", err.message);
+
+        // A failure without a message still reports the exit code.
+        let err = selection(Some(2), b"", "  \n").unwrap_err();
+        assert!(err.message.contains('2'), "{}", err.message);
+
+        // Cancellation and "nothing matched" are empty selections.
+        assert_eq!(
+            selection(Some(130), b"", "").unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(selection(Some(1), b"", "").unwrap(), Vec::<String>::new());
+        assert_eq!(selection(Some(0), b"", "").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            selection(Some(0), b"vim\n", "").unwrap(),
+            vec!["vim".to_string()]
+        );
     }
 
     #[test]

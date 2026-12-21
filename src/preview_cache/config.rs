@@ -1,7 +1,10 @@
 use std::{collections::HashSet, env, path::PathBuf};
 
-use crate::xbps::conf::{
-    ConfigFile, DEFAULT_ROOTDIR, load_config_files, parse_config_line,
+use crate::{
+    scratch,
+    xbps::conf::{
+        ConfigFile, DEFAULT_ROOTDIR, load_config_files, parse_config_line,
+    },
 };
 
 use super::{CACHE_FILE_NAME, CACHE_SUBDIR, RepoSource};
@@ -25,12 +28,8 @@ fn parse_repo_config(files: &[ConfigFile]) -> RepoConfig {
         architecture: None,
         repositories: Vec::new(),
     };
-    let mut seen = HashSet::new();
     let mut seen_repos = HashSet::new();
     for file in files {
-        if !seen.insert(file.basename.clone()) {
-            continue;
-        }
         for line in file.content.lines() {
             let Some((key, value)) = parse_config_line(line) else {
                 continue;
@@ -109,20 +108,27 @@ fn uname_machine() -> Option<String> {
     machine.to_str().ok().map(ToOwned::to_owned)
 }
 
-pub(super) fn cache_path() -> PathBuf {
+pub(super) fn cache_path() -> Option<PathBuf> {
     if let Some(dir) = env::var_os("XDG_CACHE_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
     {
-        return dir.join(CACHE_SUBDIR).join(CACHE_FILE_NAME);
+        return Some(dir.join(CACHE_SUBDIR).join(CACHE_FILE_NAME));
     }
     if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
         let home = PathBuf::from(home);
-        return home.join(".cache").join(CACHE_SUBDIR).join(CACHE_FILE_NAME);
+        return Some(
+            home.join(".cache").join(CACHE_SUBDIR).join(CACHE_FILE_NAME),
+        );
     }
-    let uid = unsafe { libc::geteuid() };
-    env::temp_dir().join(format!("nil-cache-{uid}")).join(CACHE_FILE_NAME)
+    fallback_cache_dir().map(|dir| dir.join(CACHE_SUBDIR).join(CACHE_FILE_NAME))
+}
+
+/// Last resort when neither `XDG_CACHE_HOME` nor HOME is set: a directory in the
+/// shared temp dir, usable only while we own it and nobody else can write to it.
+fn fallback_cache_dir() -> Option<PathBuf> {
+    scratch::private_dir("nil-cache")
 }
 
 #[cfg(test)]
@@ -133,16 +139,10 @@ mod tests {
     fn parses_repo_config_precedence() {
         let files = vec![
             ConfigFile {
-                basename: "00.conf".into(),
                 content: "repository=https://a.example/repo\nrootdir=/mnt\n"
                     .into(),
             },
             ConfigFile {
-                basename: "00.conf".into(),
-                content: "repository=https://ignored.example/\n".into(),
-            },
-            ConfigFile {
-                basename: "10.conf".into(),
                 content:
                     "architecture=aarch64\nrepository=https://a.example/repo\n"
                         .into(),
@@ -151,6 +151,7 @@ mod tests {
         let config = parse_repo_config(&files);
         assert_eq!(config.rootdir, PathBuf::from("/mnt"));
         assert_eq!(config.architecture.as_deref(), Some("aarch64"));
+        // The repeated repository is kept once, where it first appeared.
         assert_eq!(config.repositories, vec!["https://a.example/repo"]);
         assert_eq!(
             remote_repo_string("https://a.example:8080/repo/x86_64"),

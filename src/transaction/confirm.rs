@@ -9,14 +9,11 @@ use crate::{
     xbps::{self, Action, TransactionPackage},
 };
 
-use super::TransactionKind;
-
 /// Shows the dry-run transaction and asks for confirmation before the
 /// aria2c prefetch stage; the final xbps-install call skips its own prompt
 /// once the user has answered.
 pub(super) fn confirm_plan(
     plan: &DryRunPlan,
-    kind: TransactionKind,
     assume_yes: bool,
     config: &prefetch::PrefetchConfig,
     color: bool,
@@ -25,24 +22,20 @@ pub(super) fn confirm_plan(
     if assume_yes {
         return Ok(true);
     }
-    let label = match kind {
-        TransactionKind::Update => "updated",
-        TransactionKind::Install => "installed",
-    };
-    write_stdout(format_args!(
-        "[nil] {} packages will be {label}:\n",
-        plan.packages.len()
-    ))?;
     if plan.packages.is_empty() {
         // Unparseable dry-run lines: show them as they came.
         write_stdout(format_args!("{}\n", plan.output.trim_end()))?;
     } else {
-        let installed =
-            if plan.packages.iter().any(|p| p.action != Action::Install) {
-                xbps::installed_versions(verbose)
-            } else {
-                HashMap::new()
-            };
+        write_stdout(format_args!("{}\n", action_summary(&plan.packages)))?;
+        let installed = if plan
+            .packages
+            .iter()
+            .any(|package| shows_old_version(&package.action))
+        {
+            xbps::installed_versions(verbose)
+        } else {
+            HashMap::new()
+        };
         let body =
             plan::render(&plan.packages, &installed, color, stdout_columns());
         write_stdout(format_args!("{body}\n"))?;
@@ -60,8 +53,47 @@ pub(super) fn confirm_plan(
     // Prompt on stderr so it stays visible when stdout is piped.
     eprint!("[nil] proceed? [Y/n] ");
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    if io::stdin().read_line(&mut answer)? == 0 {
+        // Ctrl-D: nothing was typed, so nothing was agreed to.
+        return Ok(false);
+    }
     Ok(confirm_answer(&answer))
+}
+
+/// The old version column only means something for packages that replace an
+/// installed one.
+fn shows_old_version(action: &Action) -> bool {
+    matches!(action, Action::Update | Action::Downgrade | Action::Remove)
+}
+
+/// "[nil] 2 packages will be installed, 1 package will be removed:", following
+/// the summary xbps prints for a transaction.
+fn action_summary(packages: &[TransactionPackage]) -> String {
+    const COUNTED: [(Action, &str); 7] = [
+        (Action::Install, "installed"),
+        (Action::Update, "updated"),
+        (Action::Reinstall, "reinstalled"),
+        (Action::Downgrade, "downgraded"),
+        (Action::Remove, "removed"),
+        (Action::Configure, "configured"),
+        (Action::Hold, "on hold"),
+    ];
+    let parts = COUNTED
+        .iter()
+        .filter_map(|(action, word)| {
+            let count = packages.iter().filter(|p| &p.action == action).count();
+            (count > 0).then(|| {
+                format!(
+                    "{count} package{} will be {word}",
+                    if count == 1 { "" } else { "s" }
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        return format!("[nil] {} packages:", packages.len());
+    }
+    format!("[nil] {}:", parts.join(", "))
 }
 
 fn confirm_answer(answer: &str) -> bool {
@@ -96,10 +128,7 @@ pub(super) fn dry_run_plan(
             })
         }
         Err(err) => {
-            eprintln!(
-                "[nil] warning: dry-run failed, skipping prefetch: {}",
-                err.message
-            );
+            eprintln!("[nil] warning: dry-run failed: {}", err.message);
             None
         }
     }
@@ -108,6 +137,7 @@ pub(super) fn dry_run_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::xbps::parse_dry_run;
 
     #[test]
     fn confirm_answers_default_to_yes() {
@@ -118,5 +148,29 @@ mod tests {
         assert!(confirm_answer("huh?"));
         assert!(!confirm_answer("n"));
         assert!(!confirm_answer("NO\n"));
+    }
+
+    #[test]
+    fn summarizes_every_action_in_the_transaction() {
+        let packages = parse_dry_run(
+            "\
+sl-5.05_1 install x86_64 https://example.org/repo 10 20
+vim-9.1_1 update x86_64 https://example.org/repo 10 20
+zstd-1.6_1 remove x86_64 https://example.org/repo 10 20",
+        );
+        assert_eq!(
+            action_summary(&packages),
+            "[nil] 1 package will be installed, 1 package will be updated, \
+             1 package will be removed:"
+        );
+        assert_eq!(action_summary(&[]), "[nil] 0 packages:");
+    }
+
+    #[test]
+    fn uncounted_actions_still_show_a_count() {
+        let packages = parse_dry_run(
+            "sl-5.05_1 wobble x86_64 https://example.org/repo 10 20",
+        );
+        assert_eq!(action_summary(&packages), "[nil] 1 packages:");
     }
 }

@@ -4,6 +4,11 @@ use std::{
     path::Path,
 };
 
+/// index.plist is a few megabytes at most. A header claiming more is corrupt
+/// or hostile, and allocating it would panic on capacity overflow before
+/// `read_exact` could report the short read.
+const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+
 pub(super) fn read_index_plist(path: &Path) -> Result<String, String> {
     let file = File::open(path)
         .map_err(|err| format!("failed to open {}: {err}", path.display()))?;
@@ -28,9 +33,16 @@ fn index_plist_from_reader<R: Read>(mut reader: R) -> Result<String, String> {
             skip_tar_data(&mut reader, size)?;
             continue;
         }
+        if size > MAX_INDEX_BYTES {
+            return Err(format!("index.plist is too large: {size} bytes"));
+        }
         let size = usize::try_from(size)
             .map_err(|_| "index.plist is too large".to_string())?;
-        let mut content = vec![0_u8; size];
+        let mut content = Vec::new();
+        content
+            .try_reserve_exact(size)
+            .map_err(|err| format!("failed to allocate index.plist: {err}"))?;
+        content.resize(size, 0);
         reader
             .read_exact(&mut content)
             .map_err(|err| format!("failed to read index.plist: {err}"))?;
@@ -78,7 +90,7 @@ fn tar_size(bytes: &[u8]) -> Result<u64, String> {
         let mut value = u64::from(first & 0x7f);
         for &byte in &bytes[1..] {
             value = value
-                .checked_shl(8)
+                .checked_mul(256)
                 .and_then(|value| value.checked_add(u64::from(byte)))
                 .ok_or_else(|| "tar size overflow".to_string())?;
         }
@@ -126,5 +138,31 @@ mod tests {
             zstd::stream::Decoder::new(io::Cursor::new(compressed)).unwrap();
         let plist = index_plist_from_reader(stream).unwrap();
         assert_eq!(plist, String::from_utf8_lossy(content));
+    }
+
+    #[test]
+    fn rejects_an_oversized_index_before_allocating() {
+        let mut header = [0_u8; 512];
+        header[..11].copy_from_slice(b"index.plist");
+        // Base-256 size past the limit and past Vec's capacity.
+        let size: u64 = MAX_INDEX_BYTES + 1;
+        header[124] = 0x80;
+        header[128..136].copy_from_slice(&size.to_be_bytes());
+        header[156] = b'0';
+        let compressed = zstd::stream::encode_all(&header[..], 1).unwrap();
+        let stream =
+            zstd::stream::Decoder::new(io::Cursor::new(compressed)).unwrap();
+        let err = index_plist_from_reader(stream).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn rejects_a_base256_size_that_overflows() {
+        let mut header = [0_u8; 512];
+        header[..11].copy_from_slice(b"index.plist");
+        header[124] = 0xff;
+        header[156] = b'0';
+        let err = tar_size(&header[124..136]).unwrap_err();
+        assert_eq!(err, "tar size overflow");
     }
 }

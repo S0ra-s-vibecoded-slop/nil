@@ -32,7 +32,7 @@ pub fn run(program: &str, args: &[String], verbose: bool) -> Res<()> {
     if verbose {
         print_command(program, args);
     }
-    run_command(command, program)
+    run_command(command, program, true)
 }
 
 pub fn run_elevated(program: &str, args: &[String], verbose: bool) -> Res<()> {
@@ -42,7 +42,7 @@ pub fn run_elevated(program: &str, args: &[String], verbose: bool) -> Res<()> {
     if verbose {
         print_command(program, args);
     }
-    run_command(command, program)
+    run_command(command, program, false)
 }
 
 pub fn run_output(
@@ -79,20 +79,67 @@ fn print_command(program: &str, args: &[String]) {
     }
 }
 
-fn run_command(mut command: Command, program: &str) -> Res<()> {
+fn run_command(
+    mut command: Command,
+    program: &str,
+    read_only: bool,
+) -> Res<()> {
     let status = command.status().map_err(|err| {
         NilError::usage(format!("failed to run {program}: {err}"))
     })?;
-    ensure_success(program, status)
+    ensure_success(program, status, read_only)
 }
 
-fn ensure_success(program: &str, status: ExitStatus) -> Res<()> {
-    if status.success() || is_sigpipe(status) {
+/// A read-only command killed by SIGPIPE only met a closed pipe, as in
+/// `nil list | head`, which is a success. A mutating one died halfway through
+/// its work, so the transaction is unknown and worth reporting.
+fn ensure_success(
+    program: &str,
+    status: ExitStatus,
+    read_only: bool,
+) -> Res<()> {
+    if status.success() || (read_only && is_sigpipe(status)) {
         return Ok(());
     }
-    Err(NilError::xbps_status(format!("{program} failed"), status))
+    Err(NilError::xbps_status(
+        format!("{program} failed{}", signal_note(status)),
+        status,
+    ))
 }
 
 fn is_sigpipe(status: ExitStatus) -> bool {
     status.signal() == Some(libc::SIGPIPE)
+}
+
+/// " (signal 13)" when the child died from a signal instead of exiting.
+fn signal_note(status: ExitStatus) -> String {
+    status
+        .signal()
+        .map_or(String::new(), |signal| format!(" (signal {signal})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::ExitStatusExt;
+
+    use super::*;
+
+    #[test]
+    fn a_broken_pipe_is_only_success_for_a_reading_command() {
+        let status = ExitStatus::from_raw(libc::SIGPIPE);
+        assert!(is_sigpipe(status));
+        assert!(ensure_success("xbps-query", status, true).is_ok());
+
+        let err = ensure_success("xbps-install", status, false).unwrap_err();
+        assert_eq!(err.exit_code, 3);
+        assert_eq!(err.message, "xbps-install failed (signal 13)");
+    }
+
+    #[test]
+    fn a_real_failure_keeps_its_exit_code() {
+        let status = ExitStatus::from_raw(7 << 8);
+        let err = ensure_success("xbps-remove", status, true).unwrap_err();
+        assert_eq!(err.exit_code, 7);
+        assert_eq!(err.message, "xbps-remove failed");
+    }
 }

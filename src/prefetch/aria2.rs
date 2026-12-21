@@ -1,9 +1,7 @@
 use std::{
-    env,
     fmt::Write as _,
-    fs::{self, File},
     io,
-    path::{Path, PathBuf},
+    path::Path,
     process::{self, Stdio},
     thread,
     time::Duration,
@@ -13,6 +11,7 @@ use crate::{
     NilError, Res, elevate,
     output::stderr_columns,
     progress::{DownloadBar, POLL_INTERVAL_MS},
+    scratch::Scratch,
     xbps::TransactionPackage,
 };
 
@@ -156,6 +155,9 @@ fn aria2_args(
         // our progress bar sees smooth file growth.
         "--file-allocation=none".to_string(),
         "--disk-cache=0".to_string(),
+        // One segment per archive: the bar counts bytes from the start of the
+        // file, and a user's --split would let later segments land first.
+        "--split=1".to_string(),
         "--download-result=hide".to_string(),
     ];
     if quiet {
@@ -175,32 +177,22 @@ fn aria2_args(
 }
 
 struct CapturedOutput {
-    path: PathBuf,
-    file: File,
+    scratch: Scratch,
 }
 
 impl CapturedOutput {
     fn new() -> Res<Self> {
-        let path =
-            env::temp_dir().join(format!("nil-aria2-{}.log", process::id()));
-        let file = File::create(&path)?;
-        Ok(Self { path, file })
+        Ok(Self { scratch: Scratch::create("nil-aria2", ".log")? })
     }
 
     fn attach(&self, command: &mut process::Command) -> io::Result<()> {
-        command.stdout(Stdio::from(self.file.try_clone()?));
-        command.stderr(Stdio::from(self.file.try_clone()?));
+        command.stdout(Stdio::from(self.scratch.try_clone()?));
+        command.stderr(Stdio::from(self.scratch.try_clone()?));
         Ok(())
     }
 
     fn errors(&self) -> String {
-        fs::read_to_string(&self.path).unwrap_or_default()
-    }
-}
-
-impl Drop for CapturedOutput {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        self.scratch.contents()
     }
 }
 
@@ -218,6 +210,7 @@ mod tests {
         assert!(flag("--enable-color=false"));
         assert!(flag("--file-allocation=none"));
         assert!(flag("--disk-cache=0"));
+        assert!(flag("--split=1"));
 
         let verbose =
             aria2_args(4, Path::new("/cache"), Path::new("/list"), false);

@@ -8,6 +8,10 @@ pub enum Value {
     Dict(Vec<(String, Value)>),
 }
 
+/// index.plist nests a couple of levels at most. A hostile archive could
+/// otherwise drive the recursive descent deep enough to blow the stack.
+const MAX_DEPTH: usize = 64;
+
 pub fn parse_index_packages(
     input: &str,
     mut visit: impl FnMut(&str, &[(String, Value)]),
@@ -43,6 +47,7 @@ pub fn parse_index_packages(
 struct Parser<'a> {
     input: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 struct Tag<'a> {
@@ -53,7 +58,7 @@ struct Tag<'a> {
 
 impl<'a> Parser<'a> {
     fn new(input: &'a str) -> Self {
-        Self { input, pos: 0 }
+        Self { input, pos: 0, depth: 0 }
     }
 
     fn rest(&self) -> &'a str {
@@ -180,10 +185,29 @@ impl<'a> Parser<'a> {
                 self.finish_bool("false", tag.self_closing)?;
                 Ok(Value::Bool(false))
             }
-            "array" => self.parse_array(tag.self_closing),
-            "dict" => self.parse_dict(tag.self_closing),
+            "array" => {
+                self.enter()?;
+                let value = self.parse_array(tag.self_closing);
+                self.depth -= 1;
+                value
+            }
+            "dict" => {
+                self.enter()?;
+                let value = self.parse_dict(tag.self_closing);
+                self.depth -= 1;
+                value
+            }
             other => Err(format!("unsupported plist tag <{other}>")),
         }
+    }
+
+    /// Counts a container we are about to descend into.
+    fn enter(&mut self) -> Result<(), String> {
+        if self.depth >= MAX_DEPTH {
+            return Err(format!("plist nesting exceeds {MAX_DEPTH} levels"));
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     fn parse_string(&mut self, self_closing: bool) -> Result<Value, String> {
@@ -415,5 +439,25 @@ mod tests {
         assert!(
             parse_index_packages("<plist><array/></plist>", |_, _| {}).is_err()
         );
+    }
+
+    fn nested(depth: usize) -> String {
+        let mut text =
+            String::from("<plist><dict><key>sl</key><dict><key>arr</key>");
+        for _ in 0..depth {
+            text.push_str("<array>");
+        }
+        for _ in 0..depth {
+            text.push_str("</array>");
+        }
+        text.push_str("</dict></dict></plist>");
+        text
+    }
+
+    #[test]
+    fn rejects_excessive_nesting() {
+        // The package dict already counts as one level.
+        assert!(parse_index_packages(&nested(100), |_, _| {}).is_err());
+        parse_index_packages(&nested(MAX_DEPTH - 1), |_, _| {}).unwrap();
     }
 }

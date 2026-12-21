@@ -1,4 +1,4 @@
-use std::{collections::HashSet, env, path::PathBuf};
+use std::{env, path::PathBuf};
 
 use crate::{
     cli::GlobalOpts,
@@ -9,7 +9,8 @@ use crate::{
 };
 
 const DEFAULT_JOBS: u32 = 8;
-const DEFAULT_CACHEDIR: &str = "/var/cache/xbps";
+/// xbps's own default, relative to the rootdir (`XBPS_CACHE_PATH`).
+const DEFAULT_CACHEDIR: &str = "var/cache/xbps";
 
 pub(crate) struct PrefetchConfig {
     pub(crate) jobs: u32,
@@ -27,13 +28,17 @@ pub(crate) fn config_if_enabled(opts: &GlobalOpts) -> Option<PrefetchConfig> {
     }
     elevate::find_in_path("aria2c")?;
     let paths = config_paths();
-    let cachedir = opts
-        .cachedir
-        .clone()
-        .or_else(env_cachedir)
-        .or(paths.cachedir)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CACHEDIR));
-    Some(PrefetchConfig { jobs, cachedir, rootdir: paths.rootdir })
+    Some(PrefetchConfig {
+        jobs,
+        cachedir: resolve_cachedir(cachedir_override(opts), &paths),
+        rootdir: paths.rootdir,
+    })
+}
+
+/// The cache directory the user asked for, if any. The final xbps-install call
+/// needs it too, or it would download into its own cache instead.
+pub(crate) fn cachedir_override(opts: &GlobalOpts) -> Option<PathBuf> {
+    opts.cachedir.clone().or_else(env_cachedir)
 }
 
 fn env_cachedir() -> Option<PathBuf> {
@@ -81,14 +86,10 @@ fn config_paths() -> ConfigPaths {
 }
 
 fn resolve_config_files(files: &[ConfigFile]) -> ConfigPaths {
-    let mut seen = HashSet::new();
     let mut rootdir = PathBuf::from(DEFAULT_ROOTDIR);
-    let mut cachedir: Option<&str> = None;
+    let mut cachedir: Option<PathBuf> = None;
 
     for file in files {
-        if !seen.insert(file.basename.clone()) {
-            continue;
-        }
         for line in file.content.lines() {
             let Some((key, value)) = parse_config_line(line) else {
                 continue;
@@ -98,33 +99,45 @@ fn resolve_config_files(files: &[ConfigFile]) -> ConfigPaths {
                     rootdir = PathBuf::from(value);
                 }
                 "cachedir" if !value.is_empty() => {
-                    cachedir = Some(value);
+                    cachedir = Some(PathBuf::from(value));
                 }
                 _ => {}
             }
         }
     }
 
-    let cachedir = cachedir.map(|value| {
-        let path = PathBuf::from(value);
-        if path.is_absolute() { path } else { rootdir.join(path) }
-    });
+    let cachedir = cachedir.map(|path| absolutize(path, &rootdir));
     ConfigPaths { rootdir, cachedir }
+}
+
+/// xbps reads a relative cachedir from under the rootdir.
+fn absolutize(path: PathBuf, rootdir: &std::path::Path) -> PathBuf {
+    if path.is_absolute() { path } else { rootdir.join(path) }
+}
+
+fn resolve_cachedir(
+    override_dir: Option<PathBuf>,
+    paths: &ConfigPaths,
+) -> PathBuf {
+    let dir = override_dir
+        .or_else(|| paths.cachedir.clone())
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CACHEDIR));
+    absolutize(dir, &paths.rootdir)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn config_file(name: &str, content: &str) -> ConfigFile {
-        ConfigFile { basename: name.into(), content: content.to_string() }
+    fn config_file(content: &str) -> ConfigFile {
+        ConfigFile { content: content.to_string() }
     }
 
     #[test]
     fn later_config_value_wins() {
         let files = vec![
-            config_file("00.conf", "cachedir=/etc/cache"),
-            config_file("10.conf", "cachedir=/share/cache"),
+            config_file("cachedir=/etc/cache"),
+            config_file("cachedir=/share/cache"),
         ];
         assert_eq!(
             resolve_config_files(&files),
@@ -136,23 +149,9 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_basename_is_skipped() {
-        let files = vec![
-            config_file("00.conf", "cachedir=/etc/cache"),
-            config_file("00.conf", "cachedir=/share/cache"),
-        ];
-        assert_eq!(
-            resolve_config_files(&files).cachedir,
-            Some(PathBuf::from("/etc/cache"))
-        );
-    }
-
-    #[test]
     fn relative_cachedir_uses_rootdir() {
-        let files = vec![config_file(
-            "xbps.conf",
-            "rootdir=/mnt/root\ncachedir=var/cache/xbps",
-        )];
+        let files =
+            vec![config_file("rootdir=/mnt/root\ncachedir=var/cache/xbps")];
         let paths = resolve_config_files(&files);
         assert_eq!(paths.rootdir, PathBuf::from("/mnt/root"));
         assert_eq!(
@@ -163,7 +162,34 @@ mod tests {
 
     #[test]
     fn missing_cachedir_returns_none() {
-        let files = vec![config_file("xbps.conf", "repository=https://x\n")];
+        let files = vec![config_file("repository=https://x\n")];
         assert_eq!(resolve_config_files(&files), ConfigPaths::default());
+    }
+
+    #[test]
+    fn default_cachedir_lives_under_the_rootdir() {
+        let paths =
+            ConfigPaths { rootdir: PathBuf::from("/mnt/root"), cachedir: None };
+        assert_eq!(
+            resolve_cachedir(None, &paths),
+            PathBuf::from("/mnt/root/var/cache/xbps")
+        );
+    }
+
+    #[test]
+    fn overrides_stay_absolute_and_relative_ones_use_rootdir() {
+        let paths = ConfigPaths {
+            rootdir: PathBuf::from("/mnt/root"),
+            cachedir: Some(PathBuf::from("/etc/cache")),
+        };
+        assert_eq!(
+            resolve_cachedir(Some(PathBuf::from("/mnt/cache")), &paths),
+            PathBuf::from("/mnt/cache")
+        );
+        assert_eq!(
+            resolve_cachedir(Some(PathBuf::from("var/cache")), &paths),
+            PathBuf::from("/mnt/root/var/cache")
+        );
+        assert_eq!(resolve_cachedir(None, &paths), PathBuf::from("/etc/cache"));
     }
 }

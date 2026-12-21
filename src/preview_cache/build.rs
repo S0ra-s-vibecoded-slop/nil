@@ -1,4 +1,11 @@
-use std::{collections::BTreeMap, fs, path::Path, process};
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    io::Write as _,
+    path::{Path, PathBuf},
+    process,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use crate::plist;
 
@@ -67,15 +74,31 @@ fn ensure_cache_parent(path: &Path) -> Result<(), String> {
 }
 
 fn write_cache_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp =
-        path.with_file_name(format!("{CACHE_FILE_NAME}.tmp-{}", process::id()));
-    if let Err(err) = fs::write(&tmp, bytes) {
+    let tmp = temp_cache_path(path);
+    // create_new opens with O_EXCL, so a planted symlink at the predictable
+    // temp name is rejected instead of followed.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|err| {
+        format!("failed to write preview cache {}: {err}", tmp.display())
+    })?;
+    if let Err(err) = file.write_all(bytes) {
         let _ = fs::remove_file(&tmp);
         return Err(format!(
             "failed to write preview cache {}: {err}",
             tmp.display()
         ));
     }
+    if let Err(err) = file.flush().and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "failed to flush preview cache {}: {err}",
+            tmp.display()
+        ));
+    }
+    drop(file);
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!(
@@ -84,4 +107,14 @@ fn write_cache_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Unpredictable enough that a stale or planted file rarely collides, and the
+/// nanosecond stamp keeps two runs of the same process apart.
+fn temp_cache_path(path: &Path) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let name = format!("{CACHE_FILE_NAME}.tmp-{:x}-{nanos:x}", process::id());
+    path.with_file_name(name)
 }

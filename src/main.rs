@@ -1,12 +1,15 @@
 #![warn(clippy::pedantic)]
-use std::{collections::HashSet, env::args_os, process::ExitCode};
+use std::{
+    collections::HashSet, env::args_os, ffi::OsString, path::Path,
+    process::ExitCode,
+};
 
 use crate::{
     args::{append_yes, plain_args, with_args},
     cli::{Command, GlobalOpts},
     output::write_stdout,
     pkg::Package,
-    transaction::{TransactionKind, run_install_transaction},
+    transaction::run_install_transaction,
 };
 
 mod args;
@@ -23,6 +26,7 @@ mod prefetch;
 mod preview;
 mod preview_cache;
 mod progress;
+mod scratch;
 mod sizes;
 mod transaction;
 mod xbps;
@@ -41,18 +45,16 @@ enum InstallMode {
 fn main() -> ExitCode {
     use std::io::IsTerminal;
 
-    let args = args_os()
-        .skip(1)
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    let parsed = cli::parse(&args);
-    let color_stderr = match &parsed {
-        Ok(parsed) => {
-            parsed.opts.color.enabled(std::io::stderr().is_terminal())
-        }
-        Err(_) => {
-            cli::scan_color_mode(&args).enabled(std::io::stderr().is_terminal())
-        }
+    let raw_args = args_os().skip(1).collect::<Vec<_>>();
+    let parsed = cli::parse_args(&raw_args);
+    let color_stderr = if let Ok(parsed) = &parsed {
+        parsed.opts.color.enabled(std::io::stderr().is_terminal())
+    } else {
+        let args = raw_args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        cli::scan_color_mode(&args).enabled(std::io::stderr().is_terminal())
     };
     let result = match parsed {
         Ok(parsed) => {
@@ -212,22 +214,31 @@ fn select_and_install(
 
     let selected = match mode {
         InstallMode::Normal | InstallMode::Force => selected,
-        InstallMode::Devel => {
-            selected.into_iter().map(|name| format!("{name}-devel")).collect()
-        }
+        InstallMode::Devel => devel_targets(&selected),
     };
     let mut flags = Vec::new();
     if matches!(mode, InstallMode::Force) {
         flags.push("-f".to_string());
     }
     append_yes(&mut flags, opts.yes);
-    run_install_transaction(
-        &flags,
-        &selected,
-        opts,
-        TransactionKind::Install,
-        color,
-    )
+    run_install_transaction(&flags, &selected, opts, color)
+}
+
+/// `devinstall` installs the selection and its -devel siblings. The version
+/// belongs to the selected package, so the -devel name is built from the
+/// package name alone: `foo-1.0_1` becomes `foo-1.0_1` and `foo-devel`.
+fn devel_targets(selected: &[String]) -> Vec<String> {
+    let mut targets = Vec::with_capacity(selected.len() * 2);
+    for pkgver in selected {
+        targets.push(pkgver.clone());
+        let name = xbps::split_pkgver(pkgver)
+            .map_or(pkgver.as_str(), |(name, _)| name);
+        let devel = format!("{name}-devel");
+        if !targets.contains(&devel) {
+            targets.push(devel);
+        }
+    }
+    targets
 }
 
 fn preview_package(package: &str, color: bool, verbose: bool) -> Res<()> {
@@ -252,7 +263,7 @@ fn sync(opts: &GlobalOpts) -> Res<()> {
 fn update(opts: &GlobalOpts, color: bool) -> Res<()> {
     let mut flags = plain_args(&["-uv"]);
     append_yes(&mut flags, opts.yes);
-    run_install_transaction(&flags, &[], opts, TransactionKind::Update, color)
+    run_install_transaction(&flags, &[], opts, color)
 }
 
 fn add_repo(package: String, opts: &GlobalOpts) -> Res<()> {
@@ -285,30 +296,44 @@ fn repo_list(opts: &GlobalOpts) -> Res<()> {
 fn what_provides(file: String, opts: &GlobalOpts) -> Res<()> {
     if elevate::find_in_path("xlocate").is_none() {
         return Err(NilError::usage(
-            "xlocate not found in PATH\nInstall plocate, or try: nil remotesearchfile <file>",
+            "xlocate not found in PATH\n\
+             Install xtools and run `xlocate -S` to build its database, or \
+             try: nil remotesearchfile <file>",
         ));
     }
     xbps::run("xlocate", &[file], opts.verbose)
 }
 
-fn relay(subcommand: &str, args: &[String], opts: &GlobalOpts) -> Res<()> {
+fn relay(subcommand: &str, args: &[OsString], opts: &GlobalOpts) -> Res<()> {
     let program = format!("xbps-{subcommand}");
     let Some(path) = elevate::find_in_path(&program) else {
         return Err(NilError::usage(format!(
             "unknown xbps subcommand '{subcommand}': '{program}' not found in PATH"
         )));
     };
+    // The relay execs xbps as it is, so a root caller mutates through it just
+    // as through any other subcommand. Reading ones need no guard.
+    if needs_root_guard(subcommand) {
+        elevate::root_guard()?;
+    }
     if opts.verbose {
-        eprintln!("[nil] running: {program} {}", args.join(" "));
+        let shown = args
+            .iter()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!("[nil] running: {program} {shown}");
     }
     relay_exec(&path, &program, args)
 }
 
-fn relay_exec(
-    path: &std::path::Path,
-    program: &str,
-    args: &[String],
-) -> Res<()> {
+/// xbps subcommands that only read, so running nil as root through them harms
+/// nothing. Everything else is guarded, an unknown one included.
+fn needs_root_guard(subcommand: &str) -> bool {
+    !matches!(subcommand, "query" | "dgraph" | "checkvers" | "uhelper")
+}
+
+fn relay_exec(path: &Path, program: &str, args: &[OsString]) -> Res<()> {
     use std::os::unix::process::CommandExt;
 
     let err = std::process::Command::new(path).args(args).exec();
@@ -336,4 +361,42 @@ fn collect_candidates(terms: &[String]) -> Res<Vec<Package>> {
 fn truncate_and_sort(packages: &mut Vec<Package>, term: &str) {
     packages.truncate(100);
     pkg::sort_matches(packages, term);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_reading_subcommands_skip_the_root_guard() {
+        for subcommand in ["query", "dgraph", "checkvers", "uhelper"] {
+            assert!(!needs_root_guard(subcommand), "{subcommand}");
+        }
+        for subcommand in ["remove", "install", "rindex", "wobble"] {
+            assert!(needs_root_guard(subcommand), "{subcommand}");
+        }
+    }
+
+    #[test]
+    fn devinstall_adds_devel_without_touching_the_version() {
+        let selected = vec!["foo-1.0_1".to_string(), "bar-2_1".to_string()];
+        assert_eq!(
+            devel_targets(&selected),
+            vec![
+                "foo-1.0_1".to_string(),
+                "foo-devel".to_string(),
+                "bar-2_1".to_string(),
+                "bar-devel".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn devinstall_keeps_a_selection_that_is_already_devel() {
+        let selected = vec!["foo-devel-1.0_1".to_string()];
+        assert_eq!(
+            devel_targets(&selected),
+            vec!["foo-devel-1.0_1".to_string(), "foo-devel-devel".to_string()]
+        );
+    }
 }

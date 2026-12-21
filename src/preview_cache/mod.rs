@@ -73,7 +73,7 @@ fn cache_state() -> Option<CacheState> {
     if repos.is_empty() {
         return None;
     }
-    let path = cache_path();
+    let path = cache_path()?;
     let fingerprint = fingerprint(&arch, &repos);
     Some(CacheState { path, fingerprint, repos })
 }

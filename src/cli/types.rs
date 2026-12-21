@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -27,7 +27,7 @@ pub enum Command {
     ListAlternatives,
     SetAlternative { package: String },
     WhatProvides { file: String },
-    Passthrough { subcommand: String, args: Vec<String> },
+    Passthrough { subcommand: String, args: Vec<OsString> },
     Help,
     Version,
 }

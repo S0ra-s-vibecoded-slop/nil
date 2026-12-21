@@ -1,7 +1,7 @@
 use std::{collections::HashMap, fmt::Write as _};
 
 use crate::{
-    colors::{BDIM, BOLD, CYAN, GREEN, MAGENTA, RESET, YELLOW},
+    colors::{BDIM, BOLD, CYAN, GREEN, MAGENTA, RED, RESET, YELLOW},
     preview_cache::humanize_number,
     xbps::{Action, TransactionPackage, split_pkgver},
 };
@@ -72,7 +72,7 @@ fn render_table(
         let action_word = package.action.to_string();
         let action = cell(
             &format!("{action_word:<ACTION_WIDTH$}"),
-            action_color(package.action, color),
+            action_color(&package.action, color),
         );
         let old =
             cell(&format!("{old:<OLD_WIDTH$}"), if color { BDIM } else { "" });
@@ -92,7 +92,7 @@ fn cell(text: &str, style: &str) -> String {
     }
 }
 
-fn action_color(action: Action, color: bool) -> &'static str {
+fn action_color(action: &Action, color: bool) -> &'static str {
     if !color {
         return "";
     }
@@ -101,6 +101,11 @@ fn action_color(action: Action, color: bool) -> &'static str {
         Action::Update => YELLOW,
         Action::Reinstall => CYAN,
         Action::Downgrade => MAGENTA,
+        Action::Remove => RED,
+        Action::Configure
+        | Action::Hold
+        | Action::Download
+        | Action::Other(_) => BDIM,
     }
 }
 

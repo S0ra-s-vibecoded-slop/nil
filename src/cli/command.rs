@@ -1,9 +1,11 @@
+use std::ffi::OsString;
+
 use crate::{NilError, Res};
 
 use super::flags::{FlagEffect, consume_flag};
 use super::types::{Command, GlobalOpts, Parsed};
 
-pub(super) fn parse_passthrough(args: &[String]) -> Res<Parsed> {
+pub(super) fn parse_passthrough(args: &[OsString]) -> Res<Parsed> {
     let Some((subcommand, rest)) = args.split_first() else {
         return Err(NilError::usage(
             "nil -- requires an xbps subcommand\nExample: nil -- query -Rs vim",
@@ -11,7 +13,7 @@ pub(super) fn parse_passthrough(args: &[String]) -> Res<Parsed> {
     };
     Ok(Parsed {
         command: Command::Passthrough {
-            subcommand: subcommand.clone(),
+            subcommand: subcommand.to_string_lossy().into_owned(),
             args: rest.to_vec(),
         },
         opts: GlobalOpts::default(),
