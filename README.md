@@ -40,6 +40,8 @@ nil -- query -Rs vim       # xbps passthrough
 nil --help
 ```
 
+In the picker, `Tab` selects several packages and `Enter` installs them all.
+
 ## Other features
 
 - `fzf` picker with a name-only list and colorized package previews

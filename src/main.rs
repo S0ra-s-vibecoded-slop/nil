@@ -311,11 +311,9 @@ fn relay(subcommand: &str, args: &[OsString], opts: &GlobalOpts) -> Res<()> {
             "unknown xbps subcommand '{subcommand}': '{program}' not found in PATH"
         )));
     };
-    // The relay execs xbps as it is, so a root caller mutates through it just
-    // as through any other subcommand. Reading ones need no guard.
-    if needs_root_guard(subcommand) {
-        elevate::root_guard()?;
-    }
+    // No elevation and no root guard here: the relay execs xbps as it is, so
+    // nil neither runs sudo for the caller nor has an opinion on their uid.
+    // The guard belongs to run_elevated, the only place nil reaches for sudo.
     if opts.verbose {
         let shown = args
             .iter()
@@ -325,12 +323,6 @@ fn relay(subcommand: &str, args: &[OsString], opts: &GlobalOpts) -> Res<()> {
         eprintln!("[nil] running: {program} {shown}");
     }
     relay_exec(&path, &program, args)
-}
-
-/// xbps subcommands that only read, so running nil as root through them harms
-/// nothing. Everything else is guarded, an unknown one included.
-fn needs_root_guard(subcommand: &str) -> bool {
-    !matches!(subcommand, "query" | "dgraph" | "checkvers" | "uhelper")
 }
 
 fn relay_exec(path: &Path, program: &str, args: &[OsString]) -> Res<()> {
@@ -366,16 +358,6 @@ fn truncate_and_sort(packages: &mut Vec<Package>, term: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_reading_subcommands_skip_the_root_guard() {
-        for subcommand in ["query", "dgraph", "checkvers", "uhelper"] {
-            assert!(!needs_root_guard(subcommand), "{subcommand}");
-        }
-        for subcommand in ["remove", "install", "rindex", "wobble"] {
-            assert!(needs_root_guard(subcommand), "{subcommand}");
-        }
-    }
 
     #[test]
     fn devinstall_adds_devel_without_touching_the_version() {
