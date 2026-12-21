@@ -88,12 +88,21 @@ impl Loader {
 
     fn load_include(&mut self, dir: &Path, value: &str, depth: usize) {
         // xbps joins absolute include patterns with the rootdir and relative
-        // ones with the directory of the file holding the include.
-        let path = match value.strip_prefix('/') {
+        // ones with the directory of the file holding the include, then runs
+        // the result through glob(3): a pattern reads every file it matches,
+        // and one that matches nothing is not an error.
+        let base = match value.strip_prefix('/') {
             Some(rest) => self.rootdir.join(rest),
             None => dir.join(value),
         };
-        self.load_file(&path, depth);
+        let pattern = base.to_string_lossy();
+        let Ok(paths) = glob::glob(&pattern) else {
+            self.load_file(&base, depth);
+            return;
+        };
+        for path in paths.filter_map(Result::ok) {
+            self.load_file(&path, depth);
+        }
     }
 
     fn push(&mut self, content: &str) {
@@ -204,6 +213,27 @@ mod tests {
         let text = load(&[etc.as_path()]);
         assert!(text.contains("include=two.conf"));
         assert!(!text.contains("cachedir=/deep/cache"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn expands_include_patterns_and_tolerates_a_nomatch() {
+        let root = temp_root("glob");
+        let etc = root.join("etc");
+        // The included files live in a subdirectory, so the directory scan
+        // cannot pick them up on its own.
+        write(&etc, "00.conf", "include=inc/*.conf\n");
+        write(&etc.join("inc"), "b.conf", "cachedir=/b/cache\n");
+        write(&etc.join("inc"), "a.conf", "cachedir=/a/cache\n");
+        write(&etc.join("inc"), "skip.txt", "cachedir=/txt/cache\n");
+        write(&etc, "10.conf", "include=inc/none.conf\nrootdir=/mnt\n");
+
+        let text = load(&[etc.as_path()]);
+        assert!(text.contains("cachedir=/a/cache"));
+        assert!(text.contains("cachedir=/b/cache"));
+        // Only .conf files match, and a pattern that matches nothing is quiet.
+        assert!(!text.contains("/txt/cache"));
+        assert!(text.contains("rootdir=/mnt"));
         fs::remove_dir_all(&root).unwrap();
     }
 

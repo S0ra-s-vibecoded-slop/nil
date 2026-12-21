@@ -11,12 +11,6 @@ pub(crate) fn with_args(
     args
 }
 
-pub(crate) fn concat_args(prefix: &[String], rest: &[String]) -> Vec<String> {
-    let mut args = prefix.to_vec();
-    args.extend(rest.iter().cloned());
-    args
-}
-
 pub(crate) fn append_yes(args: &mut Vec<String>, yes: bool) {
     if yes {
         args.push("-y".to_string());

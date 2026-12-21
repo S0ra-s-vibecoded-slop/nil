@@ -1,5 +1,6 @@
 use std::{
     fmt::Write as _,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -74,26 +75,50 @@ pub(super) fn download_items(
 /// failure paths call this: aria2c removes the control file of every download it
 /// finishes, so after a success anything left in the cache belongs to another
 /// nil run still writing it.
+///
+/// An artifact is dropped only when it is not its full length. A cached archive
+/// whose signature never arrived keeps its place, and the next run fetches the
+/// 512 bytes that are actually missing rather than the whole package again.
 pub(super) fn remove_incomplete(
     cachedir: &Path,
     packages: &[TransactionPackage],
 ) {
+    let paths = incomplete_paths(cachedir, packages);
+    if paths.is_empty() {
+        return;
+    }
     let Ok(mut command) = elevate::elevated("rm") else {
         return;
     };
     command.arg("-f");
+    command.args(&paths);
+    let _ = command.status();
+}
+
+/// The control files, plus the artifacts that are not their full length.
+fn incomplete_paths(
+    cachedir: &Path,
+    packages: &[TransactionPackage],
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
     for package in packages {
-        let names = [
-            format!("{}.aria2", package.filename()),
-            format!("{}.aria2", package.signature_filename()),
-            package.filename(),
-            package.signature_filename(),
-        ];
-        for name in names {
-            command.arg(cachedir.join(name));
+        for (name, size) in [
+            (package.filename(), package.download_size),
+            (package.signature_filename(), SIGNATURE_SIZE),
+        ] {
+            // A control file means the download never finished.
+            paths.push(cachedir.join(format!("{name}.aria2")));
+            if !whole(cachedir, &name, size) {
+                paths.push(cachedir.join(name));
+            }
         }
     }
-    let _ = command.status();
+    paths
+}
+
+/// Whether the artifact is there at the length it should be.
+fn whole(cachedir: &Path, name: &str, size: u64) -> bool {
+    fs::metadata(cachedir.join(name)).is_ok_and(|meta| meta.len() == size)
 }
 
 pub(super) struct TempList {
@@ -186,6 +211,34 @@ vim-9.1_1 install x86_64 https://example.org/repo 100 800",
             fs::read_to_string(list.path()).unwrap(),
             format!("{}\n{}\n", items[0].url, items[1].url)
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_keeps_the_artifact_that_is_already_whole() {
+        let dir = temp_dir("cleanup");
+        let packages = crate::xbps::parse_dry_run(
+            "sl-5.05_1 install x86_64 https://example.org/repo 100 9469",
+        );
+        // The archive is cached in full; only its signature is missing.
+        let archive = dir.join(packages[0].filename());
+        fs::write(&archive, vec![b'x'; 9469]).unwrap();
+
+        let paths = incomplete_paths(&dir, &packages);
+        assert!(!paths.contains(&archive), "{paths:?}");
+        assert_eq!(paths.len(), 3, "{paths:?}");
+        assert!(
+            paths.contains(
+                &dir.join(format!("{}.aria2", packages[0].filename()))
+            )
+        );
+        assert!(paths.contains(&dir.join(packages[0].signature_filename())));
+
+        // A half-written archive goes with its control file.
+        fs::write(&archive, b"x").unwrap();
+        let paths = incomplete_paths(&dir, &packages);
+        assert_eq!(paths.len(), 4, "{paths:?}");
+        assert!(paths.contains(&archive));
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -23,7 +23,9 @@ Options and environment variables:
 
 The confirmation screen shows xbps-style disk usage. After confirmation,
 `nil` prints the time until xbps exits: `[nil] elapsed: 1.234s`. Failed
-downloads retry once with half the jobs.
+downloads retry once with half the jobs. If the transaction changes while
+`nil` downloads it asks again, and when it cannot re-check, xbps confirms
+for itself.
 
 **Note:** `repo-default.voidlinux.org` can return HTTP 429 errors with
 parallel downloads. Most other mirrors are untested.

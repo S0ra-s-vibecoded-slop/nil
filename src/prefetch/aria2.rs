@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsString,
     fmt::Write as _,
     io,
     path::Path,
@@ -36,7 +37,12 @@ pub(super) fn run_aria2c(
     let mut command = elevate::elevated("aria2c")?;
     command.args(&args);
     if verbose {
-        eprintln!("[nil] running: aria2c {}", args.join(" "));
+        let shown = args
+            .iter()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!("[nil] running: aria2c {shown}");
         let status = command.status().map_err(|err| {
             NilError::usage(format!("failed to run aria2c: {err}"))
         })?;
@@ -141,36 +147,36 @@ fn aria2_args(
     cachedir: &Path,
     list: &Path,
     quiet: bool,
-) -> Vec<String> {
+) -> Vec<OsString> {
     let mut args = vec![
-        "-j".to_string(),
-        jobs.to_string(),
-        "-d".to_string(),
-        cachedir.to_string_lossy().into_owned(),
-        "-i".to_string(),
-        list.to_string_lossy().into_owned(),
-        "--allow-overwrite=true".to_string(),
-        "--auto-file-renaming=false".to_string(),
+        "-j".into(),
+        jobs.to_string().into(),
+        "-d".into(),
+        cachedir.as_os_str().to_os_string(),
+        "-i".into(),
+        list.as_os_str().to_os_string(),
+        "--allow-overwrite=true".into(),
+        "--auto-file-renaming=false".into(),
         // Allocate as bytes arrive and bypass aria2c's 16MiB disk cache, so
         // our progress bar sees smooth file growth.
-        "--file-allocation=none".to_string(),
-        "--disk-cache=0".to_string(),
+        "--file-allocation=none".into(),
+        "--disk-cache=0".into(),
         // One segment per archive: the bar counts bytes from the start of the
         // file, and a user's --split would let later segments land first.
-        "--split=1".to_string(),
-        "--download-result=hide".to_string(),
+        "--split=1".into(),
+        "--download-result=hide".into(),
     ];
     if quiet {
         args.extend([
-            "--summary-interval=0".to_string(),
-            "--console-log-level=error".to_string(),
-            "--enable-color=false".to_string(),
+            "--summary-interval=0".into(),
+            "--console-log-level=error".into(),
+            "--enable-color=false".into(),
         ]);
     } else {
         args.extend([
             // Raw per-download progress lines for verbose mode.
-            "--summary-interval=1".to_string(),
-            "--console-log-level=warn".to_string(),
+            "--summary-interval=1".into(),
+            "--console-log-level=warn".into(),
         ]);
     }
     args

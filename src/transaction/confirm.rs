@@ -111,6 +111,7 @@ pub(super) fn dry_run_plan(
     flags: &[String],
     packages: &[String],
     opts: &GlobalOpts,
+    warn: bool,
 ) -> Option<DryRunPlan> {
     let mut args = plain_args(&["-n"]);
     args.extend(flags.iter().cloned());
@@ -128,7 +129,9 @@ pub(super) fn dry_run_plan(
             })
         }
         Err(err) => {
-            eprintln!("[nil] warning: dry-run failed: {}", err.message);
+            if warn {
+                eprintln!("[nil] warning: dry-run failed: {}", err.message);
+            }
             None
         }
     }

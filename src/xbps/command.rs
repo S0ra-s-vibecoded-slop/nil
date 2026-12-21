@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     os::unix::process::ExitStatusExt,
     process::{Command, ExitStatus},
 };
@@ -26,7 +27,13 @@ pub fn search(term: &str) -> Res<Vec<Package>> {
         .collect()
 }
 
-pub fn run(program: &str, args: &[String], verbose: bool) -> Res<()> {
+/// Arguments are `AsRef<OsStr>` rather than `String` so a path that no UTF-8
+/// conversion survives — a cachedir, say — reaches the child unchanged.
+pub fn run(
+    program: &str,
+    args: &[impl AsRef<OsStr>],
+    verbose: bool,
+) -> Res<()> {
     let mut command = Command::new(program);
     command.args(args);
     if verbose {
@@ -35,7 +42,11 @@ pub fn run(program: &str, args: &[String], verbose: bool) -> Res<()> {
     run_command(command, program, true)
 }
 
-pub fn run_elevated(program: &str, args: &[String], verbose: bool) -> Res<()> {
+pub fn run_elevated(
+    program: &str,
+    args: &[impl AsRef<OsStr>],
+    verbose: bool,
+) -> Res<()> {
     elevate::root_guard()?;
     let mut command = elevate::elevated(program)?;
     command.args(args);
@@ -47,7 +58,7 @@ pub fn run_elevated(program: &str, args: &[String], verbose: bool) -> Res<()> {
 
 pub fn run_output(
     program: &str,
-    args: &[String],
+    args: &[impl AsRef<OsStr>],
     verbose: bool,
 ) -> Res<String> {
     let mut command = Command::new(program);
@@ -71,11 +82,16 @@ pub fn run_output(
     Ok(String::from_utf8(output.stdout)?)
 }
 
-fn print_command(program: &str, args: &[String]) {
+fn print_command(program: &str, args: &[impl AsRef<OsStr>]) {
     if args.is_empty() {
         eprintln!("[nil] running: {program}");
     } else {
-        eprintln!("[nil] running: {program} {}", args.join(" "));
+        let shown = args
+            .iter()
+            .map(|arg| arg.as_ref().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!("[nil] running: {program} {shown}");
     }
 }
 
