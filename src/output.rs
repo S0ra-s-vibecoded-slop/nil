@@ -32,16 +32,10 @@ pub(crate) fn stderr_columns() -> usize {
     columns_via_ioctl(2)
 }
 
-#[cfg(unix)]
 fn columns_via_ioctl(fd: i32) -> usize {
     let mut ws =
         libc::winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
     // SAFETY: ioctl fills ws with the current window size of fd.
     let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
     if rc == 0 { usize::from(ws.ws_col) } else { 80 }
-}
-
-#[cfg(not(unix))]
-fn columns_via_ioctl(_fd: i32) -> usize {
-    80
 }

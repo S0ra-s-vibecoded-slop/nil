@@ -39,15 +39,6 @@ enum InstallMode {
 }
 
 fn main() -> ExitCode {
-    #[cfg(not(unix))]
-    {
-        eprintln!(
-            "If you managed to use xbps outside of Linux, let me know, I'm impressed,\n 
-            but for now, this is a fatal error."
-        );
-        return ExitCode::FAILURE;
-    }
-
     use std::io::IsTerminal;
 
     let args = args_os()

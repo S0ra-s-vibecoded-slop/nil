@@ -1,4 +1,7 @@
-use std::{collections::HashMap, fmt::Write as _, fs, path::Path};
+use std::{
+    collections::HashMap, ffi::CString, fmt::Write as _, fs, mem::MaybeUninit,
+    os::unix::ffi::OsStrExt, path::Path,
+};
 
 use crate::{
     plist::{self, Value},
@@ -162,10 +165,7 @@ fn value_u64(value: &Value) -> Option<u64> {
     }
 }
 
-#[cfg(unix)]
 fn disk_available(rootdir: &Path) -> u64 {
-    use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
-
     let Ok(path) = CString::new(rootdir.as_os_str().as_bytes()) else {
         return 0;
     };
@@ -179,11 +179,6 @@ fn disk_available(rootdir: &Path) -> u64 {
     let bytes =
         u128::from(stats.f_bfree).saturating_mul(u128::from(stats.f_bsize));
     u64::try_from(bytes).unwrap_or(u64::MAX)
-}
-
-#[cfg(not(unix))]
-fn disk_available(_rootdir: &Path) -> u64 {
-    0
 }
 
 #[cfg(test)]

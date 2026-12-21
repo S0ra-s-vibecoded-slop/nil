@@ -1,4 +1,7 @@
-use std::process::{Command, ExitStatus};
+use std::{
+    os::unix::process::ExitStatusExt,
+    process::{Command, ExitStatus},
+};
 
 use crate::{NilError, Res, elevate, pkg::Package};
 
@@ -90,14 +93,6 @@ fn ensure_success(program: &str, status: ExitStatus) -> Res<()> {
     Err(NilError::xbps_status(format!("{program} failed"), status))
 }
 
-#[cfg(unix)]
 fn is_sigpipe(status: ExitStatus) -> bool {
-    use std::os::unix::process::ExitStatusExt;
-
     status.signal() == Some(libc::SIGPIPE)
-}
-
-#[cfg(not(unix))]
-fn is_sigpipe(_status: ExitStatus) -> bool {
-    false
 }
