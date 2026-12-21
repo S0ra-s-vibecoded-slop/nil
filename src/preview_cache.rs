@@ -465,7 +465,7 @@ fn render_field(
     }
 }
 
-fn humanize_number(number: i64) -> String {
+pub(crate) fn humanize_number(number: i64) -> String {
     if number < 0 {
         return format!("{number}B");
     }

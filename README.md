@@ -41,11 +41,25 @@ Run `nil --help` for the full command and alias list.
   - `--no-prefetch`
   - `--cachedir <dir>` / `NIL_CACHEDIR` (defaults to xbps config resolution,
     then `/var/cache/xbps`)
-  - `-v, --verbose` shows commands, dry-run output, and aria2c output
-  - the dry-run package list is shown and confirmed (`[Y/n]`) before the
+  - `-v, --verbose` shows commands, dry-run output, and raw aria2c output
+    (normally aria2c's console is suppressed and only captured errors are
+    reported on failure)
+  - the dry-run transaction is shown as a colorized xbps-install-style table
+    (plain list on narrow terminals) and confirmed (`[Y/n]`) before the
     prefetch stage; the final `xbps-install` then runs with `-y` so xbps does
     not ask again
-  - aria2c's per-download progress lines stay visible while prefetching
+  - the confirmation view also shows xbps-style size metrics: size to
+    download, size required/freed on disk, and space available on disk
+  - cached packages are skipped (only when both `.xbps` and its `.sig2` are
+    present; xbps re-downloads otherwise) and prefetching draws a single
+    aggregate progress bar on stderr when it is a terminal
+  - package archives and their `.sig2` signatures are fetched together in
+    parallel; xbps still verifies each signature locally before installing
+  - after confirmation, nil prints the elapsed time up to xbps exiting on
+    stderr (`[nil] elapsed: …s`)
+  - mirrors that throttle parallel connections with HTTP 429 (repo-default
+    among them) get one retry pass with half the jobs, over only the files
+    that never arrived
   - graceful fallback: if `aria2c` is missing or prefetch fails, the normal
     `xbps-install` transaction still runs
 - `--color=auto|yes|no` and `--no-color`; help, search, errors, and previews

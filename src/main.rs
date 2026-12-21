@@ -1,16 +1,17 @@
 #![warn(clippy::pedantic)]
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env::args_os,
     error::Error,
     fmt,
     process::{ExitCode, ExitStatus},
+    time::{Duration, Instant},
 };
 
 use crate::{
     cli::{Command, GlobalOpts},
     pkg::Package,
-    xbps::TransactionPackage,
+    xbps::{Action, TransactionPackage},
 };
 
 mod cli;
@@ -18,10 +19,13 @@ mod colors;
 mod elevate;
 mod fzf;
 mod pkg;
+mod plan;
 mod plist;
 mod prefetch;
 mod preview;
 mod preview_cache;
+mod progress;
+mod sizes;
 mod xbps;
 
 use colors::{RED, RESET};
@@ -193,7 +197,7 @@ fn dispatch(command: Command, opts: &GlobalOpts, color: bool) -> Res<()> {
             opts.verbose,
         ),
         Command::Sync => sync(opts),
-        Command::Update => update(opts),
+        Command::Update => update(opts, color),
         Command::Search { terms } => search(&terms, color),
         Command::SearchFile { file } => xbps::run(
             "xbps-query",
@@ -286,7 +290,13 @@ fn select_and_install(
         flags.push("-f".to_string());
     }
     append_yes(&mut flags, opts.yes);
-    run_install_transaction(&flags, &selected, opts, TransactionKind::Install)
+    run_install_transaction(
+        &flags,
+        &selected,
+        opts,
+        TransactionKind::Install,
+        color,
+    )
 }
 
 fn preview_package(package: &str, color: bool, verbose: bool) -> Res<()> {
@@ -308,10 +318,10 @@ fn sync(opts: &GlobalOpts) -> Res<()> {
     Ok(())
 }
 
-fn update(opts: &GlobalOpts) -> Res<()> {
+fn update(opts: &GlobalOpts, color: bool) -> Res<()> {
     let mut flags = plain_args(&["-uv"]);
     append_yes(&mut flags, opts.yes);
-    run_install_transaction(&flags, &[], opts, TransactionKind::Update)
+    run_install_transaction(&flags, &[], opts, TransactionKind::Update, color)
 }
 
 fn run_install_transaction(
@@ -319,6 +329,7 @@ fn run_install_transaction(
     packages: &[String],
     opts: &GlobalOpts,
     kind: TransactionKind,
+    color: bool,
 ) -> Res<()> {
     use std::io::IsTerminal;
 
@@ -346,12 +357,19 @@ fn run_install_transaction(
 
     let assume_yes =
         opts.yes || plan.packages.is_empty() || !std::io::stdin().is_terminal();
-    if !confirm_plan(&plan, kind, assume_yes)? {
+    if !confirm_plan(&plan, kind, assume_yes, &config, color, opts.verbose)? {
         write_stdout(format_args!("[nil] aborted.\n"))?;
         return Ok(());
     }
+    let started = Instant::now();
     if !plan.packages.is_empty() {
-        match prefetch::prefetch(&plan.packages, &config, opts.verbose) {
+        let color_stderr = opts.color.enabled(std::io::stderr().is_terminal());
+        match prefetch::prefetch(
+            &plan.packages,
+            &config,
+            opts.verbose,
+            color_stderr,
+        ) {
             Ok(()) => {}
             Err(err) if err.is_broken_pipe() => return Err(err),
             Err(err) => {
@@ -363,7 +381,24 @@ fn run_install_transaction(
     let mut final_flags = flags.to_vec();
     final_flags.push("-y".to_string());
     let args = concat_args(&final_flags, packages);
-    xbps::run_elevated("xbps-install", &args, opts.verbose)
+    let result = xbps::run_elevated("xbps-install", &args, opts.verbose);
+    report_elapsed(started);
+    result
+}
+
+fn report_elapsed(started: Instant) {
+    use std::io::Write as _;
+
+    let elapsed = started.elapsed();
+    let _ = writeln!(
+        std::io::stderr(),
+        "[nil] elapsed: {}",
+        format_elapsed(elapsed)
+    );
+}
+
+fn format_elapsed(elapsed: Duration) -> String {
+    format!("{:.3}s", elapsed.as_secs_f64())
 }
 
 /// Shows the dry-run transaction and asks for confirmation before the
@@ -373,6 +408,9 @@ fn confirm_plan(
     plan: &DryRunPlan,
     kind: TransactionKind,
     assume_yes: bool,
+    config: &prefetch::PrefetchConfig,
+    color: bool,
+    verbose: bool,
 ) -> Res<bool> {
     if assume_yes {
         return Ok(true);
@@ -385,7 +423,30 @@ fn confirm_plan(
         "[nil] {} packages will be {label}:\n",
         plan.packages.len()
     ))?;
-    write_stdout(format_args!("{}\n", plan.output.trim_end()))?;
+    if plan.packages.is_empty() {
+        // Unparseable dry-run lines: show them as they came.
+        write_stdout(format_args!("{}\n", plan.output.trim_end()))?;
+    } else {
+        let installed =
+            if plan.packages.iter().any(|p| p.action != Action::Install) {
+                xbps::installed_versions(verbose)
+            } else {
+                HashMap::new()
+            };
+        let body =
+            plan::render(&plan.packages, &installed, color, stdout_columns());
+        write_stdout(format_args!("{body}\n"))?;
+        let sizes = sizes::measure(
+            &plan.packages,
+            &config.cachedir,
+            &config.rootdir,
+            verbose,
+        );
+        let summary = sizes.render();
+        if !summary.is_empty() {
+            write_stdout(format_args!("\n{summary}\n"))?;
+        }
+    }
     // Prompt on stderr so it stays visible when stdout is piped.
     eprint!("[nil] proceed? [Y/n] ");
     let mut answer = String::new();
@@ -396,6 +457,40 @@ fn confirm_plan(
 fn confirm_answer(answer: &str) -> bool {
     let answer = answer.trim().to_ascii_lowercase();
     !(answer == "n" || answer == "no")
+}
+
+// Terminal width of a stream, with xbps's get_maxcols semantics: 0 when the
+// stream is not a tty, 80 when the ioctl fails.
+fn stdout_columns() -> usize {
+    use std::io::IsTerminal;
+
+    if !std::io::stdout().is_terminal() {
+        return 0;
+    }
+    columns_via_ioctl(1)
+}
+
+pub(crate) fn stderr_columns() -> usize {
+    use std::io::IsTerminal;
+
+    if !std::io::stderr().is_terminal() {
+        return 0;
+    }
+    columns_via_ioctl(2)
+}
+
+#[cfg(unix)]
+fn columns_via_ioctl(fd: i32) -> usize {
+    let mut ws =
+        libc::winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
+    // SAFETY: ioctl fills ws with the current window size of fd.
+    let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
+    if rc == 0 { usize::from(ws.ws_col) } else { 80 }
+}
+
+#[cfg(not(unix))]
+fn columns_via_ioctl(_fd: i32) -> usize {
+    80
 }
 
 struct DryRunPlan {
@@ -572,6 +667,12 @@ fn append_yes(args: &mut Vec<String>, yes: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_elapsed_seconds_with_millisecond_precision() {
+        assert_eq!(format_elapsed(Duration::from_millis(1234)), "1.234s");
+        assert_eq!(format_elapsed(Duration::from_millis(5)), "0.005s");
+    }
 
     #[test]
     fn confirm_answers_default_to_yes() {
