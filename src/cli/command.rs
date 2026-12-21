@@ -5,7 +5,10 @@ use crate::{NilError, Res};
 use super::flags::{FlagEffect, consume_flag};
 use super::types::{Command, GlobalOpts, Parsed};
 
-pub(super) fn parse_passthrough(args: &[OsString]) -> Res<Parsed> {
+pub(super) fn parse_passthrough(
+    args: &[OsString],
+    opts: GlobalOpts,
+) -> Res<Parsed> {
     let Some((subcommand, rest)) = args.split_first() else {
         return Err(NilError::usage(
             "nil -- requires an xbps subcommand\nExample: nil -- query -Rs vim",
@@ -16,7 +19,7 @@ pub(super) fn parse_passthrough(args: &[OsString]) -> Res<Parsed> {
             subcommand: subcommand.to_string_lossy().into_owned(),
             args: rest.to_vec(),
         },
-        opts: GlobalOpts::default(),
+        opts,
     })
 }
 
@@ -126,6 +129,11 @@ fn take_global_flags(
     let mut positionals = Vec::new();
     let mut index = 0;
     while index < args.len() {
+        if args[index] == "--" {
+            // `--` routes to the passthrough only before the command; after
+            // one it is just an argument, and no package is named `--`.
+            return Err(unknown_option(name, "--"));
+        }
         if args[index].starts_with('-') {
             match consume_flag(args, index, opts)? {
                 FlagEffect::Consumed(count) => index += count,

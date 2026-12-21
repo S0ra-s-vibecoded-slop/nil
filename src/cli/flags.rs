@@ -61,6 +61,9 @@ pub(super) fn consume_flag(
         }
         "-h" | "--help" => Ok(FlagEffect::Help),
         "--version" => Ok(FlagEffect::Version),
+        // `--` ends the flags. Where it leads a passthrough is the caller's
+        // business; here it only stops the scan.
+        "--" => Ok(FlagEffect::NotFlag),
         "-j" | "--jobs" => {
             let value = flag_value(args, index, arg)?;
             opts.jobs = Some(parse_jobs(value, arg)?);

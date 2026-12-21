@@ -10,31 +10,32 @@ use std::ffi::OsString;
 /// Parses the raw command line. Passthrough arguments stay as `OsString`, so a
 /// path with bytes no UTF-8 conversion survives reaches xbps unchanged.
 pub fn parse_args(args: &[OsString]) -> Res<Parsed> {
-    if args.first().is_some_and(|arg| arg.as_os_str() == "--") {
-        return parse_passthrough(&args[1..]);
-    }
-    let args = args
+    let text = args
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
-    parse(&args)
+    parse_with(&text, args)
 }
 
-pub fn parse(args: &[String]) -> Res<Parsed> {
-    if args.first().is_some_and(|arg| arg == "--") {
-        let owned = args[1..].iter().map(OsString::from).collect::<Vec<_>>();
-        return parse_passthrough(&owned);
-    }
-
+/// Parses the lossy copy, taking a passthrough tail from the originals. Both
+/// slices hold the same arguments in the same order, and the flags stop at the
+/// same place in either, so the bytes survive.
+fn parse_with(text: &[String], raw: &[OsString]) -> Res<Parsed> {
     let mut opts = GlobalOpts::default();
-    let (index, early) = parse_leading_flags(args, &mut opts)?;
+    let (index, early) = parse_leading_flags(text, &mut opts)?;
     if let Some(command) = early {
         return Ok(Parsed { command, opts });
     }
-    if index >= args.len() {
+    if index >= text.len() {
         return Ok(Parsed { command: Command::InstallAll, opts });
     }
-    let rest = &args[index + 1..];
+    if text[index] == "--" {
+        // `--` leads a passthrough wherever the flags stop, not only at the
+        // front. The flags before it stay in force: `-v` still reports what
+        // the relay runs, and `--color` still colours the errors.
+        return parse_passthrough(&raw[index + 1..], opts);
+    }
+    let rest = &text[index + 1..];
     if rest.iter().any(|arg| arg == "-h" || arg == "--help") {
         // Keep the color flags given after the command for the help output.
         opts.color = apply_color_mode(rest, opts.color);
@@ -45,8 +46,15 @@ pub fn parse(args: &[String]) -> Res<Parsed> {
         return Ok(Parsed { command: Command::Version, opts });
     }
 
-    let command = parse_command(args, index, &mut opts)?;
+    let command = parse_command(text, index, &mut opts)?;
     Ok(Parsed { command, opts })
+}
+
+/// The same, from a plain list of arguments.
+#[cfg(test)]
+pub fn parse(args: &[String]) -> Res<Parsed> {
+    let raw = args.iter().map(OsString::from).collect::<Vec<_>>();
+    parse_with(args, &raw)
 }
 
 pub fn scan_color_mode(args: &[String]) -> ColorMode {
@@ -233,6 +241,59 @@ mod tests {
         assert_eq!(auto.opts.color, ColorMode::Auto);
         let err = parse_strs(&["--color=maybe", "sl"]).unwrap_err();
         assert_eq!(err.exit_code, 1);
+    }
+
+    #[test]
+    fn double_dash_leads_a_passthrough_after_the_flags() {
+        let parsed = parse_strs(&["-v", "--", "query", "-Rs", "vim"]).unwrap();
+        assert!(parsed.opts.verbose);
+        assert_eq!(
+            parsed.command,
+            Command::Passthrough {
+                subcommand: "query".into(),
+                args: vec!["-Rs".into(), "vim".into()],
+            }
+        );
+
+        // A flag that takes a value keeps its value, and the passthrough
+        // starts after it.
+        let cached =
+            parse_strs(&["--cachedir", "/tmp/c", "--", "query"]).unwrap();
+        assert_eq!(cached.opts.cachedir, Some(PathBuf::from("/tmp/c")));
+        assert_eq!(
+            cached.command,
+            Command::Passthrough { subcommand: "query".into(), args: vec![] }
+        );
+    }
+
+    #[test]
+    fn a_relaxed_passthrough_keeps_its_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw = [
+            OsString::from("-v"),
+            OsString::from("--"),
+            OsString::from("query"),
+            OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', b'\xff']),
+        ];
+        let parsed = parse_args(&raw).unwrap();
+        assert!(parsed.opts.verbose);
+        assert_eq!(
+            parsed.command,
+            Command::Passthrough {
+                subcommand: "query".into(),
+                args: vec![OsString::from_vec(vec![
+                    b'/', b't', b'm', b'p', b'/', b'\xff'
+                ])],
+            }
+        );
+    }
+
+    #[test]
+    fn double_dash_after_the_command_is_an_argument() {
+        let err = parse_strs(&["install", "--", "vim"]).unwrap_err();
+        assert_eq!(err.exit_code, 1);
+        assert!(err.message.contains("unknown option for install: --"));
     }
 
     #[test]
