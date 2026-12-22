@@ -230,7 +230,7 @@ fn install_named(
 ) -> Res<()> {
     elevate::root_guard()?;
     let targets = match mode {
-        InstallMode::Devel => devel_targets(terms),
+        InstallMode::Devel => devel_targets_named(terms),
         _ => terms.to_vec(),
     };
     let mut flags = Vec::new();
@@ -272,9 +272,11 @@ fn select_and_install(
     run_install_transaction(&flags, &selected, opts, color)
 }
 
-/// `devinstall` installs the selection and its -devel siblings. The version
-/// belongs to the selected package, so the -devel name is built from the
-/// package name alone: `foo-1.0_1` becomes `foo-1.0_1` and `foo-devel`.
+/// `devinstall` installs the selection and its -devel siblings. The values
+/// come from the picker, so each is a full pkgver whose version never holds
+/// a dash — xbps splits them the same way — and the -devel name is built
+/// from the package name alone: `foo-1.0_1` becomes `foo-1.0_1` and
+/// `foo-devel`.
 fn devel_targets(selected: &[String]) -> Vec<String> {
     let mut targets = Vec::with_capacity(selected.len() * 2);
     for pkgver in selected {
@@ -282,6 +284,22 @@ fn devel_targets(selected: &[String]) -> Vec<String> {
         let name = xbps::split_pkgver(pkgver)
             .map_or(pkgver.as_str(), |(name, _)| name);
         let devel = format!("{name}-devel");
+        if !targets.contains(&devel) {
+            targets.push(devel);
+        }
+    }
+    targets
+}
+
+/// The terms named on the command line are names as typed, not pkgvers, so
+/// the -devel sibling is the term itself with `-devel` appended: `nil di
+/// foo-bar` asks for `foo-bar` and `foo-bar-devel`. A versioned term is the
+/// operator's own doing, and xbps's not-found is the answer to it.
+fn devel_targets_named(terms: &[String]) -> Vec<String> {
+    let mut targets = Vec::with_capacity(terms.len() * 2);
+    for term in terms {
+        targets.push(term.clone());
+        let devel = format!("{term}-devel");
         if !targets.contains(&devel) {
             targets.push(devel);
         }
@@ -436,8 +454,18 @@ mod tests {
         // `nil di sl` names a package rather than picking one, so the -devel
         // sibling is the bare name and resolves to whatever is current.
         assert_eq!(
-            devel_targets(&["sl".to_string()]),
+            devel_targets_named(&["sl".to_string()]),
             vec!["sl".to_string(), "sl-devel".to_string()]
+        );
+    }
+
+    #[test]
+    fn devinstall_of_a_hyphenated_bare_name_keeps_its_whole_name() {
+        // The dashes of a name are not versions: `nil di foo-bar` asks for
+        // foo-bar and foo-bar-devel, not foo and foo-devel.
+        assert_eq!(
+            devel_targets_named(&["foo-bar".to_string()]),
+            vec!["foo-bar".to_string(), "foo-bar-devel".to_string()]
         );
     }
 
@@ -451,6 +479,9 @@ mod tests {
 
         let opts = GlobalOpts {
             yes: true,
+            // Pinned, so an exported NIL_JOBS cannot disable the prefetch
+            // and collapse the transaction into one combined call.
+            jobs: Some(2),
             cachedir: Some(cachedir),
             ..GlobalOpts::default()
         };
@@ -528,17 +559,37 @@ exit 0
             std::fs::read_to_string(self.dir.join("log")).unwrap_or_default()
         }
 
-        /// Runs `body` with this directory as the whole `PATH`.
+        /// Runs `body` with this directory as the whole `PATH`, the root
+        /// guard exempted, and `NIL_ELEVATE` cleared, so the fakes are what
+        /// runs. A real elevator's `secure_path` would reach the system's
+        /// xbps past the fake PATH, and as root the guard would trip
+        /// before any fake ran.
         fn with_path<T>(&self, body: impl FnOnce() -> T) -> T {
             let path = self.dir.to_string_lossy().into_owned();
-            let previous = std::env::var("PATH").ok();
-            unsafe { std::env::set_var("PATH", &path) };
+            let previous_path = std::env::var("PATH").ok();
+            let previous_elevate = std::env::var_os("NIL_ELEVATE");
+            let previous_root = std::env::var_os("NIL_ROOT");
+            unsafe {
+                std::env::set_var("PATH", &path);
+                std::env::set_var("NIL_ROOT", "1");
+                std::env::remove_var("NIL_ELEVATE");
+            }
             let result = body();
-            match previous {
-                Some(previous) => unsafe {
-                    std::env::set_var("PATH", previous);
-                },
-                None => unsafe { std::env::remove_var("PATH") },
+            unsafe {
+                match previous_path {
+                    Some(previous) => std::env::set_var("PATH", previous),
+                    None => std::env::remove_var("PATH"),
+                }
+                match previous_elevate {
+                    Some(previous) => {
+                        std::env::set_var("NIL_ELEVATE", previous);
+                    }
+                    None => std::env::remove_var("NIL_ELEVATE"),
+                }
+                match previous_root {
+                    Some(previous) => std::env::set_var("NIL_ROOT", previous),
+                    None => std::env::remove_var("NIL_ROOT"),
+                }
             }
             result
         }
