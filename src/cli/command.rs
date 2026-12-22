@@ -35,13 +35,13 @@ pub(super) fn parse_command(
             package: parse_one_flags(scan, index + 1, opts, name, "package")?,
         },
         "install" | "i" => Command::Install {
-            terms: parse_install_terms(scan, index + 1, opts, name)?,
+            terms: parse_terms(scan, index + 1, opts, name)?,
         },
         "devinstall" | "di" => Command::DevInstall {
-            terms: parse_install_terms(scan, index + 1, opts, name)?,
+            terms: parse_terms(scan, index + 1, opts, name)?,
         },
         "forceinstall" | "fi" => Command::ForceInstall {
-            terms: parse_install_terms(scan, index + 1, opts, name)?,
+            terms: parse_terms(scan, index + 1, opts, name)?,
         },
         "remove" | "rm" => {
             Command::Remove { packages: require_args(rest, name, "package")? }
@@ -114,8 +114,10 @@ pub(super) fn parse_command(
             require_none(rest, name)?;
             Command::Help
         }
-        _ => Command::Install {
-            terms: parse_install_terms(scan, index, opts, "install")?,
+        // Not a subcommand of ours, so a search term: `nil vim` searches for
+        // vim and picks from the result.
+        _ => Command::Browse {
+            terms: parse_terms(scan, index, opts, "install")?,
         },
     };
     Ok(command)
@@ -158,19 +160,16 @@ fn take_global_flags(
     Ok(positionals)
 }
 
-fn parse_install_terms(
+/// The names or search terms of an install subcommand, from the arguments at
+/// `from`. Empty is allowed: `nil install` with nothing named browses
+/// everything, like bare `nil`, and the dispatch decides what that means.
+fn parse_terms(
     scan: &super::flags::Scan<'_>,
     from: usize,
     opts: &mut GlobalOpts,
     name: &str,
 ) -> Res<Vec<String>> {
-    let terms = take_global_flags(scan, from, opts, name)?;
-    if terms.is_empty() {
-        return Err(NilError::usage(format!(
-            "{name} requires at least one package search term"
-        )));
-    }
-    Ok(terms)
+    take_global_flags(scan, from, opts, name)
 }
 
 fn parse_one_flags(

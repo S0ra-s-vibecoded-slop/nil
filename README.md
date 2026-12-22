@@ -35,6 +35,7 @@ parallel downloads. Most other mirrors are untested.
 ```sh
 nil                        # browse and install packages
 nil <package>              # search and pick packages
+nil install <pkg...>       # install the named packages, no picker
 nil update                 # update the system
 nil search <term...>       # package search
 nil remove <pkg...>
@@ -43,6 +44,11 @@ nil --help
 ```
 
 In the picker, `Tab` selects several packages and `Enter` installs them all.
+
+`nil install sl vim` skips the picker: the names go to xbps, which matches an
+exact pkgname or pkgver and does no substring matching, so a typo is its error
+rather than a short list. `nil install` with nothing named browses everything,
+like bare `nil`. `di` and `fi` follow the same rule.
 
 ## Other features
 

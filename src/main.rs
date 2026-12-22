@@ -91,18 +91,21 @@ fn dispatch(command: Command, opts: &GlobalOpts, color: bool) -> Res<()> {
         Command::Version => {
             write_stdout(format_args!("nil {}\n", env!("CARGO_PKG_VERSION")))
         }
-        Command::InstallAll => install_all(opts, color),
+        Command::InstallAll => install_all(opts, color, InstallMode::Normal),
         Command::Preview { package } => {
             preview_package(&package, color, opts.verbose)
         }
-        Command::Install { terms } => {
+        Command::Browse { terms } => {
             install(&terms, InstallMode::Normal, opts, color)
         }
+        Command::Install { terms } => {
+            install_or_named(&terms, InstallMode::Normal, opts, color)
+        }
         Command::DevInstall { terms } => {
-            install(&terms, InstallMode::Devel, opts, color)
+            install_or_named(&terms, InstallMode::Devel, opts, color)
         }
         Command::ForceInstall { terms } => {
-            install(&terms, InstallMode::Force, opts, color)
+            install_or_named(&terms, InstallMode::Force, opts, color)
         }
         Command::Remove { packages } => xbps::run_elevated(
             "xbps-remove",
@@ -182,6 +185,7 @@ fn dispatch(command: Command, opts: &GlobalOpts, color: bool) -> Res<()> {
     }
 }
 
+/// Searches and picks, then installs: what `nil <term>` and `nil` do.
 fn install(
     terms: &[String],
     mode: InstallMode,
@@ -193,10 +197,54 @@ fn install(
     select_and_install(&packages, mode, opts, color)
 }
 
-fn install_all(opts: &GlobalOpts, color: bool) -> Res<()> {
+/// `nil install a b c` names its packages, so there is nothing to search or
+/// pick: xbps resolves them and installs. With nothing named there is nothing
+/// to resolve either, so the command browses everything like bare `nil`. The
+/// `-devel` expansion has nothing to work from in that case, and `nil di`
+/// installs the selection as it is.
+fn install_or_named(
+    terms: &[String],
+    mode: InstallMode,
+    opts: &GlobalOpts,
+    color: bool,
+) -> Res<()> {
+    if terms.is_empty() {
+        let mode = match mode {
+            InstallMode::Devel => InstallMode::Normal,
+            mode => mode,
+        };
+        return install_all(opts, color, mode);
+    }
+    install_named(terms, mode, opts, color)
+}
+
+/// The names as given, through the same transaction as a selection: dry run,
+/// confirmation, prefetch, re-check. xbps matches an exact pkgname or pkgver
+/// and does no substring matching, so a typo is its error rather than a short
+/// list. Run `nil` to browse.
+fn install_named(
+    terms: &[String],
+    mode: InstallMode,
+    opts: &GlobalOpts,
+    color: bool,
+) -> Res<()> {
+    elevate::root_guard()?;
+    let targets = match mode {
+        InstallMode::Devel => devel_targets(terms),
+        _ => terms.to_vec(),
+    };
+    let mut flags = Vec::new();
+    if matches!(mode, InstallMode::Force) {
+        flags.push("-f".to_string());
+    }
+    append_yes(&mut flags, opts.yes);
+    run_install_transaction(&flags, &targets, opts, color)
+}
+
+fn install_all(opts: &GlobalOpts, color: bool, mode: InstallMode) -> Res<()> {
     elevate::root_guard()?;
     let packages = xbps::search("")?;
-    select_and_install(&packages, InstallMode::Normal, opts, color)
+    select_and_install(&packages, mode, opts, color)
 }
 
 fn select_and_install(
@@ -358,6 +406,7 @@ fn truncate_and_sort(packages: &mut Vec<Package>, term: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn devinstall_adds_devel_without_touching_the_version() {
@@ -380,5 +429,133 @@ mod tests {
             devel_targets(&selected),
             vec!["foo-devel-1.0_1".to_string(), "foo-devel-devel".to_string()]
         );
+    }
+
+    #[test]
+    fn devinstall_of_a_bare_name_pins_no_version() {
+        // `nil di sl` names a package rather than picking one, so the -devel
+        // sibling is the bare name and resolves to whatever is current.
+        assert_eq!(
+            devel_targets(&["sl".to_string()]),
+            vec!["sl".to_string(), "sl-devel".to_string()]
+        );
+    }
+
+    /// A named install goes to xbps with the names as given: no search, no
+    /// picker, and the same transaction as a selection would have.
+    #[test]
+    fn a_named_install_never_searches() {
+        let fake = FakeBin::new();
+        let cachedir = fake.dir.join("cache");
+        std::fs::create_dir(&cachedir).unwrap();
+
+        let opts = GlobalOpts {
+            yes: true,
+            cachedir: Some(cachedir),
+            ..GlobalOpts::default()
+        };
+        let command = Command::Install {
+            terms: vec!["sl".to_string(), "vim".to_string()],
+        };
+        fake.with_path(|| dispatch(command, &opts, false)).unwrap();
+
+        // One line per call, in order.
+        let log = fake.log();
+        let calls: Vec<&str> = log.lines().collect();
+        assert!(!log.contains("query"), "{log}");
+        assert_eq!(calls.first().copied(), Some("-S -y"), "{log}");
+        assert!(calls.iter().any(|call| call.starts_with("-n ")), "{log}");
+
+        let last = calls.last().copied().unwrap_or_default();
+        let words: Vec<&str> = last.split(' ').collect();
+        assert!(words.contains(&"sl") && words.contains(&"vim"), "{words:?}");
+        assert!(words.contains(&"-y"), "{words:?}");
+    }
+
+    /// A fake `sudo`, `xbps-install`, `xbps-query` and `aria2c`, so a test can
+    /// watch what nil hands to them without a system or a root.
+    struct FakeBin {
+        dir: PathBuf,
+    }
+
+    const SUDO: &str = "\
+#!/bin/sh
+[ \"$1\" = \"--\" ] && shift
+exec \"$@\"
+";
+
+    /// Logs every call, then answers a dry run with one installable package.
+    const XBPS_INSTALL: &str = "\
+#!/bin/sh
+printf '%s\\n' \"$*\" >> \"__LOG__\"
+for a in \"$@\"; do
+    [ \"$a\" = \"-n\" ] && { echo 'sl-5.05_1 install x86_64 https://example.org/repo 100 20000'; exit 0; }
+done
+exit 0
+";
+
+    /// Logs every call, and nothing else. A `query` line here is a search nil
+    /// had no reason to run.
+    const XBPS_QUERY: &str = "\
+#!/bin/sh
+printf 'query %s\\n' \"$*\" >> \"__LOG__\"
+exit 0
+";
+
+    const ARIA2C: &str = "#!/bin/sh\nexit 0\n";
+
+    impl FakeBin {
+        fn new() -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!("nil-fake-{nanos}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let log = dir.join("log").to_string_lossy().into_owned();
+            for (name, body) in [
+                ("sudo", SUDO),
+                ("xbps-install", XBPS_INSTALL),
+                ("xbps-query", XBPS_QUERY),
+                ("aria2c", ARIA2C),
+            ] {
+                write_script(&dir, name, &body.replace("__LOG__", &log));
+            }
+            Self { dir }
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.dir.join("log")).unwrap_or_default()
+        }
+
+        /// Runs `body` with this directory as the whole `PATH`.
+        fn with_path<T>(&self, body: impl FnOnce() -> T) -> T {
+            let path = self.dir.to_string_lossy().into_owned();
+            let previous = std::env::var("PATH").ok();
+            unsafe { std::env::set_var("PATH", &path) };
+            let result = body();
+            match previous {
+                Some(previous) => unsafe {
+                    std::env::set_var("PATH", previous);
+                },
+                None => unsafe { std::env::remove_var("PATH") },
+            }
+            result
+        }
+    }
+
+    impl Drop for FakeBin {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
     }
 }

@@ -27,9 +27,9 @@ Environment:
   NIL_FZF_OPTS    Extra options appended to FZF_DEFAULT_OPTS
 
 Commands:
-  install <term...>        (i)                 Search and install packages
-  devinstall <term...>     (di)                Install plus -devel packages
-  forceinstall <term...>   (fi)                Force install packages
+  install <pkg...>         (i)                 Install the given packages
+  devinstall <pkg...>      (di)                Install plus -devel packages
+  forceinstall <pkg...>    (fi)                Force install packages
   remove <pkg...>          (rm)                Remove packages
   removerecursive <pkg...> (rr)                Remove with dependencies
   autoremove               (ar)                Remove orphaned packages
@@ -52,10 +52,14 @@ Commands:
   whatprovides <file>      (wp)                Find package providing file
   help                     (-h, --help)        Show this help
 
-Anything else is treated as `nil install <args>`.
+`install` takes package names and hands them to xbps, which matches an exact
+pkgname or pkgver and does no substring matching. With nothing named it
+browses everything, like bare `nil`. Anything else is a search term.
+
 Examples:
   nil                              # browse all packages
   nil vim
+  nil install sl vim               # no picker, xbps resolves the names
   nil --jobs 4 install vim
   nil -- query -Rs vim
   nil -- remove foo

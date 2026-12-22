@@ -3,31 +3,73 @@ use std::{ffi::OsString, path::PathBuf};
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     InstallAll,
-    Preview { package: String },
-    Install { terms: Vec<String> },
-    DevInstall { terms: Vec<String> },
-    ForceInstall { terms: Vec<String> },
-    Remove { packages: Vec<String> },
-    RemoveRecursive { packages: Vec<String> },
+    Preview {
+        package: String,
+    },
+    /// `nil <term>`: search, pick, install. The picker is the point.
+    Browse {
+        terms: Vec<String>,
+    },
+    /// `nil install <pkg...>`: the names go to xbps as given, no picker.
+    Install {
+        terms: Vec<String>,
+    },
+    DevInstall {
+        terms: Vec<String>,
+    },
+    ForceInstall {
+        terms: Vec<String>,
+    },
+    Remove {
+        packages: Vec<String>,
+    },
+    RemoveRecursive {
+        packages: Vec<String>,
+    },
     Autoremove,
     Cleanup,
-    Reconfigure { packages: Vec<String> },
+    Reconfigure {
+        packages: Vec<String>,
+    },
     Sync,
     Update,
-    Search { terms: Vec<String> },
-    SearchFile { file: String },
-    RemoteSearchFile { file: String },
-    Info { packages: Vec<String> },
+    Search {
+        terms: Vec<String>,
+    },
+    SearchFile {
+        file: String,
+    },
+    RemoteSearchFile {
+        file: String,
+    },
+    Info {
+        packages: Vec<String>,
+    },
     List,
-    FileList { package: String },
-    Deps { package: String },
-    Reverse { package: String },
+    FileList {
+        package: String,
+    },
+    Deps {
+        package: String,
+    },
+    Reverse {
+        package: String,
+    },
     RepoList,
-    AddRepo { package: String },
+    AddRepo {
+        package: String,
+    },
     ListAlternatives,
-    SetAlternative { package: String },
-    WhatProvides { file: String },
-    Passthrough { subcommand: String, args: Vec<OsString> },
+    SetAlternative {
+        package: String,
+    },
+    WhatProvides {
+        file: String,
+    },
+    Passthrough {
+        subcommand: String,
+        args: Vec<OsString>,
+    },
     Help,
     Version,
 }

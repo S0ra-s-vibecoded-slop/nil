@@ -118,14 +118,50 @@ mod tests {
     }
 
     #[test]
-    fn bare_package_defaults_to_install() {
+    fn a_bare_package_searches_and_picks() {
         let parsed = parse_strs(&["vim"]).unwrap();
         assert_eq!(
             parsed,
             Parsed {
-                command: Command::Install { terms: vec!["vim".into()] },
+                command: Command::Browse { terms: vec!["vim".into()] },
                 opts: GlobalOpts::default(),
             }
+        );
+    }
+
+    #[test]
+    fn the_install_subcommand_takes_names_and_none() {
+        let named = parse_strs(&["install", "sl", "vim"]).unwrap();
+        assert_eq!(
+            named.command,
+            Command::Install {
+                terms: vec!["sl".to_string(), "vim".to_string()]
+            }
+        );
+
+        // Nothing named browses everything, so the subcommand accepts zero.
+        for command in [
+            parse_strs(&["install"]).unwrap().command,
+            parse_strs(&["i"]).unwrap().command,
+            parse_strs(&["devinstall"]).unwrap().command,
+            parse_strs(&["di"]).unwrap().command,
+            parse_strs(&["fi"]).unwrap().command,
+        ] {
+            match &command {
+                Command::Install { terms }
+                | Command::DevInstall { terms }
+                | Command::ForceInstall { terms } => {
+                    assert!(terms.is_empty(), "{command:?}");
+                }
+                other => panic!("not an install: {other:?}"),
+            }
+        }
+
+        // A name that is not a subcommand of ours is still a search term.
+        let bare = parse_strs(&["nstall"]).unwrap();
+        assert_eq!(
+            bare.command,
+            Command::Browse { terms: vec!["nstall".into()] }
         );
     }
 
