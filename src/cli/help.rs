@@ -1,7 +1,7 @@
-use crate::colors::{BCYAN, BDIM, BOLD, GREEN, RESET, YELLOW};
+use crate::colors::{BCYAN, BOLD, BWHT, LGREEN, RESET, YELLOW};
 
 pub const HELP: &str = "\
-nil - a little wrapper for xbps
+nil - a parallel xbps helper
 
 Usage:
   nil [OPTIONS]                      Search all packages and install selection
@@ -52,10 +52,6 @@ Commands:
   whatprovides <file>      (wp)                Find package providing file
   help                     (-h, --help)        Show this help
 
-`install` takes package names and hands them to xbps, which matches an exact
-pkgname or pkgver and does no substring matching. With nothing named it
-browses everything, like bare `nil`. Anything else is a search term.
-
 Examples:
   nil                              # browse all packages
   nil vim
@@ -99,9 +95,9 @@ fn colorize_help_line(line: &str) -> String {
         let styled = if index == 0 {
             format!("{YELLOW}{column}{RESET}")
         } else if index == last {
-            format!("{BDIM}{column}{RESET}")
+            format!("{BWHT}{column}{RESET}")
         } else if column.starts_with('(') {
-            format!("{GREEN}{column}{RESET}")
+            format!("{LGREEN}{column}{RESET}")
         } else {
             column.to_string()
         };
@@ -116,23 +112,95 @@ fn split_help_columns(text: &str) -> Vec<(&str, &str)> {
     let mut start = 0;
     let bytes = text.as_bytes();
     let mut index = 0;
+    let mut depth = 0usize;
     while index < bytes.len() {
-        if bytes[index] != b' ' {
-            index += 1;
-            continue;
-        }
-        let space_start = index;
-        while index < bytes.len() && bytes[index] == b' ' {
-            index += 1;
-        }
-        if index - space_start >= 2 {
-            columns
-                .push((&text[start..space_start], &text[space_start..index]));
-            start = index;
+        match bytes[index] {
+            b'(' => {
+                // A long name column can abut an alias group on a single
+                // space. Split there only when the group is followed by a
+                // real description column, so parentheticals inside a
+                // description, like "(default auto)", stay put.
+                if depth == 0
+                    && index > start
+                    && bytes[index - 1] == b' '
+                    && opens_alias_group(bytes, index)
+                {
+                    columns.push((
+                        &text[start..index - 1],
+                        &text[index - 1..index],
+                    ));
+                    start = index;
+                }
+                depth += 1;
+                index += 1;
+            }
+            // The description can follow an alias group with a single space,
+            // so a closing parenthesis is a column break even on one space.
+            b')' if depth > 0 => {
+                depth -= 1;
+                let mut after = index + 1;
+                while after < bytes.len() && bytes[after] == b' ' {
+                    after += 1;
+                }
+                if after > index + 1 && after < bytes.len() {
+                    columns
+                        .push((&text[start..=index], &text[index + 1..after]));
+                    start = after;
+                    index = after;
+                } else {
+                    index += 1;
+                }
+            }
+            b' ' if depth == 0 => {
+                let space_start = index;
+                while index < bytes.len() && bytes[index] == b' ' {
+                    index += 1;
+                }
+                if index - space_start >= 2 {
+                    columns.push((
+                        &text[start..space_start],
+                        &text[space_start..index],
+                    ));
+                    start = index;
+                }
+            }
+            _ => {
+                index += 1;
+            }
         }
     }
     columns.push((&text[start..], ""));
     columns
+}
+
+/// Whether the parenthesised group opened at `open` is an alias group: one
+/// followed by a run of at least two spaces and more text, the shape every
+/// alias column in the help has.
+fn opens_alias_group(bytes: &[u8], open: usize) -> bool {
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if index == bytes.len() {
+        return false;
+    }
+    let spaces = index + 1;
+    let mut after = spaces;
+    while after < bytes.len() && bytes[after] == b' ' {
+        after += 1;
+    }
+    after - spaces >= 2 && after < bytes.len()
 }
 
 #[cfg(test)]
@@ -145,7 +213,17 @@ mod tests {
         let colored = render_help(true);
         assert!(colored.contains(&format!("{BCYAN}Usage:{RESET}")));
         assert!(colored.contains(&format!("{YELLOW}-y, --yes{RESET}")));
-        assert!(colored.contains(&format!("{GREEN}(i){RESET}")));
-        assert!(colored.contains(&format!("{BDIM}Show this help{RESET}")));
+        assert!(colored.contains(&format!("{LGREEN}(i){RESET}")));
+        // An alias list with spaces stays one green column, not three.
+        assert!(
+            colored.contains(&format!("{LGREEN}(rl, lr, listrepos){RESET}"))
+        );
+        // The long name column abuts its alias on one space and still splits.
+        assert!(colored.contains(&format!("{LGREEN}(rr){RESET}")));
+        // A parenthetical inside a description is not an alias column.
+        assert!(colored.contains(&format!(
+            "{BWHT}Colorize output: auto|yes|no (default auto){RESET}"
+        )));
+        assert!(colored.contains(&format!("{BWHT}Show this help{RESET}")));
     }
 }

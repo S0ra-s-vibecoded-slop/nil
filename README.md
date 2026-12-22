@@ -1,5 +1,5 @@
 # [&nbsp;&nbsp;&nbsp;]
-A little wrapper for xbps
+A parallel xbps helper
 
 Inspired by VPM and Paru.
 
