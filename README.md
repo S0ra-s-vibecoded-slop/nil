@@ -1,62 +1,79 @@
 # [&nbsp;&nbsp;&nbsp;]
-A little wrapper for xbps
+A parallel xbps helper
 
-Heavily inspired on VPM and Paru
+Inspired by VPM and Paru.
 
-### Usage
+`nil` wraps xbps with parallel downloads and an interactive `fzf` picker.
+
+## Parallel downloads
+
+Before installs and updates, `nil` shows the transaction and asks for
+confirmation. It then downloads missing `.xbps` packages and `.sig2`
+signatures in parallel with `aria2c`. xbps still verifies and installs them.
+If `aria2c` is missing or prefetch fails, `nil` runs the normal xbps
+transaction.
+
+Options and environment variables:
+
+- `-j, --jobs <N>` / `NIL_JOBS`: parallel downloads (default `8`; `0` or `1`
+  disables)
+- `--no-prefetch`: skip parallel downloads
+- `--cachedir <dir>` / `NIL_CACHEDIR`: package cache directory
+- `-v, --verbose`: show commands, dry-run output, and raw `aria2c` output
+
+The confirmation screen shows xbps-style disk usage. After confirmation,
+`nil` prints the time until xbps exits: `[nil] elapsed: 1.234s`. Failed
+downloads retry once with half the jobs. If the transaction changes while
+`nil` downloads it asks again, and when it cannot re-check, xbps confirms
+for itself.
+
+**Note:** `repo-default.voidlinux.org` can return HTTP 429 errors with
+parallel downloads. Most other mirrors are untested.
+
+## Usage
+
 ```sh
-# Searches and prompts a package for install
-nil <package_name>
+nil                        # browse and install packages
+nil <package>              # search and pick packages
+nil install <pkg...>       # install the named packages, no picker
+nil update                 # update the system
+nil search <term...>       # package search
+nil remove <pkg...>
+nil -- query -Rs vim       # xbps passthrough
+nil --help
 ```
 
-### Installing from source:
-Depends on:
-- `bash`
-- `fzf`
-- `rust`            &nbsp;&nbsp;(build dependency)
-- `cargo`                       (build dependency)
-- `git` &nbsp;&nbsp;&nbsp;&nbsp;(build dependency)
+In the picker, `Tab` selects several packages and `Enter` installs them all.
 
-```sh
-git clone https://github.com/S0raWasTaken/nil --depth 1
-cd nil
+`nil install sl vim` skips the picker: the names go to xbps, which matches an
+exact pkgname or pkgver and does no substring matching, so a typo is its error
+rather than a short list. `nil install` with nothing named browses everything,
+like bare `nil`. `di` and `fi` follow the same rule.
 
-# installs the nil-query binary
-cargo install --path .
+## Other features
 
-chmod +x nil
+- `fzf` picker with a name-only list and colorized package previews
+- vpm-style commands and aliases
+- `--color=auto|yes|no` and `--no-color`
 
-# Make sure to add this directory to your PATH, or move it somewhere else
-mkdir -p ~/.local/bin
+## Dependencies
 
-cp nil ~/.local/bin
+- `xbps` tools, `fzf`, and `sudo` or `doas` (or `NIL_ELEVATE`)
+- `aria2c` for parallel downloads
+- `xtools` (xlocate, specifically) for `nil whatprovides`
 
-# done!
-```
+Build with `cargo`. Install from source with `cargo install --path .`, or put
+a release binary in `$PATH`.
 
-### Grabbing a release
-The `.tar.gz` in the releases page contains the `nil-query` binary and the `nil` script.
-Just throw them wherever you find best, honestly. Also don't forget to install `fzf`.
-These two are my personal favourites:
-- `/usr/local/bin`
-- `$HOME/.local/bin`
+`nil` elevates with `sudo -- <command>`, then `doas`, and runs directly when
+it is already root. The root guard blocks nil's own mutating commands when the
+caller is root and `NIL_ROOT` is unset. `nil -- ...` is the exception: the
+relay execs the xbps tool as it is, with neither elevation nor the guard.
 
-Make sure that they're in `$PATH` and you're ready to go.
+## Notes
 
-### Extra info
-#### doas
-This wrapper uses `sudo` internally and only when doing the install.
-
-In case you use `doas` instead of `sudo`:
-1. um. okay, I guess?
-2. you probably already suffer enough that you already linked `/bin/doas` to `/bin/sudo`
-3. `doas ln -s /usr/bin/doas /usr/bin/sudo`, but make sure you don't have it already.
-
-#### Do I really need nil-query?
-Not really, but it kinda does some sorting and prettifying of `xbps-query`'s output.
-If you REALLY don't want it, just change this line on the [nil](./nil) script:
-
-```diff
-- done < <(nil-query $package | fzf -m --ansi)
-+ done < <(xbps-query $package | fzf -m)
-```
+- `NIL_FZF_OPTS` adds options to `FZF_DEFAULT_OPTS` for `fzf`.
+- Previews are cached in `$XDG_CACHE_HOME/nil/` (or `~/.cache/nil/`).
+- `nil update` syncs repository indexes once and stops early if there is
+  nothing to update.
+- xbps still verifies signatures and re-downloads anything missing or corrupt.
