@@ -5,6 +5,8 @@ Inspired by VPM and Paru.
 
 `nil` wraps xbps with parallel downloads and an interactive `fzf` picker.
 
+https://github.com/user-attachments/assets/399627de-75b2-4738-aa57-52882bf756ea
+
 ## Parallel downloads
 
 Before installs and updates, `nil` shows the transaction and asks for
