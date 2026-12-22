@@ -24,24 +24,24 @@ pub(super) fn parse_passthrough(
 }
 
 pub(super) fn parse_command(
-    args: &[String],
+    scan: &super::flags::Scan<'_>,
     index: usize,
     opts: &mut GlobalOpts,
 ) -> Res<Command> {
-    let name = &args[index];
-    let rest = &args[index + 1..];
-    let command = match name.as_str() {
+    let name = scan.arg(index);
+    let rest = &scan.text[index + 1..];
+    let command = match name {
         "__preview" => Command::Preview {
-            package: parse_one_flags(rest, opts, name, "package")?,
+            package: parse_one_flags(scan, index + 1, opts, name, "package")?,
         },
-        "install" | "i" => {
-            Command::Install { terms: parse_install_terms(rest, opts, name)? }
-        }
+        "install" | "i" => Command::Install {
+            terms: parse_install_terms(scan, index + 1, opts, name)?,
+        },
         "devinstall" | "di" => Command::DevInstall {
-            terms: parse_install_terms(rest, opts, name)?,
+            terms: parse_install_terms(scan, index + 1, opts, name)?,
         },
         "forceinstall" | "fi" => Command::ForceInstall {
-            terms: parse_install_terms(rest, opts, name)?,
+            terms: parse_install_terms(scan, index + 1, opts, name)?,
         },
         "remove" | "rm" => {
             Command::Remove { packages: require_args(rest, name, "package")? }
@@ -61,11 +61,11 @@ pub(super) fn parse_command(
             packages: require_args(rest, name, "package")?,
         },
         "sync" | "sy" => {
-            require_none_flags(rest, opts, name)?;
+            require_none_flags(scan, index + 1, opts, name)?;
             Command::Sync
         }
         "update" | "up" | "upgrade" => {
-            require_none_flags(rest, opts, name)?;
+            require_none_flags(scan, index + 1, opts, name)?;
             Command::Update
         }
         "search" | "s" => {
@@ -98,7 +98,7 @@ pub(super) fn parse_command(
             Command::RepoList
         }
         "addrepo" => Command::AddRepo {
-            package: parse_one_flags(rest, opts, name, "package")?,
+            package: parse_one_flags(scan, index + 1, opts, name, "package")?,
         },
         "listalternatives" | "la" => {
             require_none(rest, name)?;
@@ -115,27 +115,31 @@ pub(super) fn parse_command(
             Command::Help
         }
         _ => Command::Install {
-            terms: parse_install_terms(&args[index..], opts, "install")?,
+            terms: parse_install_terms(scan, index, opts, "install")?,
         },
     };
     Ok(command)
 }
 
+/// The positionals of a subcommand's own arguments, starting at `from`. Flags
+/// here are the global ones, so the scan needs the originals beside the lossy
+/// copy to read a `--cachedir` value out of.
 fn take_global_flags(
-    args: &[String],
+    scan: &super::flags::Scan<'_>,
+    from: usize,
     opts: &mut GlobalOpts,
     name: &str,
 ) -> Res<Vec<String>> {
     let mut positionals = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        if args[index] == "--" {
+    let mut index = from;
+    while index < scan.text.len() {
+        if scan.arg(index) == "--" {
             // `--` routes to the passthrough only before the command; after
             // one it is just an argument, and no package is named `--`.
             return Err(unknown_option(name, "--"));
         }
-        if args[index].starts_with('-') {
-            match consume_flag(args, index, opts)? {
+        if scan.arg(index).starts_with('-') {
+            match consume_flag(scan, index, opts)? {
                 FlagEffect::Consumed(count) => index += count,
                 FlagEffect::Help | FlagEffect::Version => {
                     return Err(NilError::usage(format!(
@@ -148,18 +152,19 @@ fn take_global_flags(
             }
             continue;
         }
-        positionals.push(args[index].clone());
+        positionals.push(scan.text[index].clone());
         index += 1;
     }
     Ok(positionals)
 }
 
 fn parse_install_terms(
-    args: &[String],
+    scan: &super::flags::Scan<'_>,
+    from: usize,
     opts: &mut GlobalOpts,
     name: &str,
 ) -> Res<Vec<String>> {
-    let terms = take_global_flags(args, opts, name)?;
+    let terms = take_global_flags(scan, from, opts, name)?;
     if terms.is_empty() {
         return Err(NilError::usage(format!(
             "{name} requires at least one package search term"
@@ -169,12 +174,13 @@ fn parse_install_terms(
 }
 
 fn parse_one_flags(
-    args: &[String],
+    scan: &super::flags::Scan<'_>,
+    from: usize,
     opts: &mut GlobalOpts,
     name: &str,
     what: &str,
 ) -> Res<String> {
-    let mut positionals = take_global_flags(args, opts, name)?;
+    let mut positionals = take_global_flags(scan, from, opts, name)?;
     if positionals.is_empty() {
         return Err(NilError::usage(format!("{name} requires a {what}")));
     }
@@ -187,11 +193,12 @@ fn parse_one_flags(
 }
 
 fn require_none_flags(
-    args: &[String],
+    scan: &super::flags::Scan<'_>,
+    from: usize,
     opts: &mut GlobalOpts,
     name: &str,
 ) -> Res<()> {
-    let positionals = take_global_flags(args, opts, name)?;
+    let positionals = take_global_flags(scan, from, opts, name)?;
     if positionals.is_empty() {
         return Ok(());
     }

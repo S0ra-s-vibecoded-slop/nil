@@ -58,9 +58,11 @@ In the picker, `Tab` selects several packages and `Enter` installs them all.
 Build with `cargo`. Install from source with `cargo install --path .`, or put
 a release binary in `$PATH`.
 
-`nil` uses `sudo -- <command>`, then `doas`. It runs directly when already
-root with `NIL_ROOT` set. The root guard blocks mutating commands as root
-unless `NIL_ROOT` is set.
+`nil` elevates with `sudo -- <command>`, then `doas`, and runs directly when
+it is already root with `NIL_ROOT` set. The root guard blocks nil's own
+mutating commands when the caller is root and `NIL_ROOT` is unset. `nil -- ...`
+is the exception: the relay execs the xbps tool as it is, with neither
+elevation nor the guard.
 
 ## Notes
 

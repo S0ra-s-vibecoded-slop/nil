@@ -1,4 +1,8 @@
-use std::path::PathBuf;
+use std::{
+    ffi::{OsStr, OsString},
+    os::unix::ffi::OsStrExt,
+    path::PathBuf,
+};
 
 use crate::{NilError, Res};
 
@@ -11,13 +15,40 @@ pub(super) enum FlagEffect {
     NotFlag,
 }
 
+/// The lossy copy of every argument, and the originals beside it. The two hold
+/// the same arguments in the same order, so a scan of one reads a value out of
+/// the other and the bytes survive.
+pub(super) struct Scan<'a> {
+    pub(super) text: &'a [String],
+    raw: &'a [OsString],
+}
+
+impl<'a> Scan<'a> {
+    pub(super) fn new(text: &'a [String], raw: &'a [OsString]) -> Self {
+        Self { text, raw }
+    }
+
+    pub(super) fn arg(&self, index: usize) -> &'a str {
+        &self.text[index]
+    }
+
+    /// The original argument, for the values a path is made of.
+    pub(super) fn os(&self, index: usize) -> Option<&'a OsStr> {
+        self.raw.get(index).map(OsStr::new)
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.text.len()
+    }
+}
+
 pub(super) fn parse_leading_flags(
-    args: &[String],
+    scan: &Scan<'_>,
     opts: &mut GlobalOpts,
 ) -> Res<(usize, Option<super::types::Command>)> {
     let mut index = 0;
-    while index < args.len() {
-        match consume_flag(args, index, opts)? {
+    while index < scan.len() {
+        match consume_flag(scan, index, opts)? {
             FlagEffect::Consumed(count) => index += count,
             FlagEffect::Help => {
                 return Ok((index, Some(super::types::Command::Help)));
@@ -32,11 +63,11 @@ pub(super) fn parse_leading_flags(
 }
 
 pub(super) fn consume_flag(
-    args: &[String],
+    scan: &Scan<'_>,
     index: usize,
     opts: &mut GlobalOpts,
 ) -> Res<FlagEffect> {
-    let arg = args[index].as_str();
+    let arg = scan.arg(index);
     match arg {
         "-y" | "--yes" => {
             opts.yes = true;
@@ -55,7 +86,7 @@ pub(super) fn consume_flag(
             Ok(FlagEffect::Consumed(1))
         }
         "--color" => {
-            let value = flag_value(args, index, arg)?;
+            let value = flag_value(scan, index, arg)?;
             opts.color = parse_color(value, arg)?;
             Ok(FlagEffect::Consumed(2))
         }
@@ -65,26 +96,47 @@ pub(super) fn consume_flag(
         // business; here it only stops the scan.
         "--" => Ok(FlagEffect::NotFlag),
         "-j" | "--jobs" => {
-            let value = flag_value(args, index, arg)?;
+            let value = flag_value(scan, index, arg)?;
             opts.jobs = Some(parse_jobs(value, arg)?);
             Ok(FlagEffect::Consumed(2))
         }
+        // The cachedir is a path, so its value is read from the original
+        // argument rather than the lossy copy: a directory whose name no UTF-8
+        // conversion survives is then the one the operator named, and it agrees
+        // with NIL_CACHEDIR, which has been read natively all along.
         "--cachedir" => {
-            let value = flag_value(args, index, arg)?;
-            opts.cachedir = Some(parse_cachedir(value, arg)?);
+            let value = scan.os(index + 1).ok_or_else(|| {
+                NilError::usage("--cachedir requires a value")
+            })?;
+            opts.cachedir = Some(parse_cachedir(value)?);
             Ok(FlagEffect::Consumed(2))
         }
-        _ => parse_long_flag(arg, opts),
+        _ => {
+            if arg.starts_with("--cachedir=") {
+                let value =
+                    scan.os(index).and_then(inline_value).ok_or_else(|| {
+                        NilError::usage("--cachedir requires a value")
+                    })?;
+                opts.cachedir = Some(parse_cachedir(value)?);
+                return Ok(FlagEffect::Consumed(1));
+            }
+            parse_long_flag(arg, opts)
+        }
     }
+}
+
+/// The bytes after the first `=`, for a `--flag=value` argument. The flag
+/// spelling in front of it is ASCII, so the offset is the same in the lossy
+/// copy and in the original.
+fn inline_value(arg: &OsStr) -> Option<&OsStr> {
+    let bytes = arg.as_bytes();
+    let equals = bytes.iter().position(|byte| *byte == b'=')?;
+    Some(OsStr::from_bytes(&bytes[equals + 1..]))
 }
 
 fn parse_long_flag(arg: &str, opts: &mut GlobalOpts) -> Res<FlagEffect> {
     if let Some(value) = arg.strip_prefix("--jobs=") {
         opts.jobs = Some(parse_jobs(value, "--jobs")?);
-        return Ok(FlagEffect::Consumed(1));
-    }
-    if let Some(value) = arg.strip_prefix("--cachedir=") {
-        opts.cachedir = Some(parse_cachedir(value, "--cachedir")?);
         return Ok(FlagEffect::Consumed(1));
     }
     if let Some(value) = arg.strip_prefix("--color=") {
@@ -100,11 +152,12 @@ fn parse_long_flag(arg: &str, opts: &mut GlobalOpts) -> Res<FlagEffect> {
 }
 
 fn flag_value<'a>(
-    args: &'a [String],
+    scan: &'a Scan<'a>,
     index: usize,
     flag: &str,
 ) -> Res<&'a str> {
-    args.get(index + 1)
+    scan.text
+        .get(index + 1)
         .map(String::as_str)
         .ok_or_else(|| NilError::usage(format!("{flag} requires a value")))
 }
@@ -115,9 +168,9 @@ fn parse_jobs(value: &str, flag: &str) -> Res<u32> {
     })
 }
 
-fn parse_cachedir(value: &str, flag: &str) -> Res<PathBuf> {
+fn parse_cachedir(value: &OsStr) -> Res<PathBuf> {
     if value.is_empty() {
-        return Err(NilError::usage(format!("{flag} requires a directory")));
+        return Err(NilError::usage("--cachedir requires a directory"));
     }
     Ok(PathBuf::from(value))
 }

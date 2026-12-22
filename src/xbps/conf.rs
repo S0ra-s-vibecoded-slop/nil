@@ -9,6 +9,15 @@ pub(crate) const DEFAULT_ROOTDIR: &str = "/";
 const CONFIG_DIRS: [&str; 2] = ["/etc/xbps.d", "/usr/share/xbps.d"];
 /// xbps parses includes one level deep and ignores nested ones (lib/conf.c).
 const MAX_INCLUDE_DEPTH: usize = 1;
+/// glob(3) with flags of 0 does not let a wildcard match a leading dot, and
+/// the glob crate would otherwise. These are the options `glob::glob` uses with
+/// the dot rule restored, spelled out because `MatchOptions::new` is not const;
+/// `Default` would have made the match case-insensitive as well.
+const MATCH_OPTIONS: glob::MatchOptions = glob::MatchOptions {
+    case_sensitive: true,
+    require_literal_separator: false,
+    require_literal_leading_dot: true,
+};
 
 /// A chunk of configuration in the order xbps reads its settings.
 pub(crate) struct ConfigFile {
@@ -88,15 +97,23 @@ impl Loader {
 
     fn load_include(&mut self, dir: &Path, value: &str, depth: usize) {
         // xbps joins absolute include patterns with the rootdir and relative
-        // ones with the directory of the file holding the include, then runs
-        // the result through glob(3): a pattern reads every file it matches,
-        // and one that matches nothing is not an error.
+        // ones with the directory of the file holding the include, then hands
+        // the result to glob(3) with flags of 0: a pattern reads every file it
+        // matches, and one that matches nothing is not an error.
+        //
+        // The glob crate is not glob(3), and the differences are known. A
+        // wildcard does not match a leading dot in either, which
+        // require_literal_leading_dot restores. `**` is the one left: the
+        // crate reads it as recursive, while glob(3) treats it as an ordinary
+        // `*`, so `inc/**/*.conf` reaches every level below `inc` here and one
+        // level there. No conf on a Void system uses it, and the two agree on
+        // every other pattern.
         let base = match value.strip_prefix('/') {
             Some(rest) => self.rootdir.join(rest),
             None => dir.join(value),
         };
         let pattern = base.to_string_lossy();
-        let Ok(paths) = glob::glob(&pattern) else {
+        let Ok(paths) = glob::glob_with(&pattern, MATCH_OPTIONS) else {
             self.load_file(&base, depth);
             return;
         };
@@ -226,6 +243,9 @@ mod tests {
         write(&etc.join("inc"), "b.conf", "cachedir=/b/cache\n");
         write(&etc.join("inc"), "a.conf", "cachedir=/a/cache\n");
         write(&etc.join("inc"), "skip.txt", "cachedir=/txt/cache\n");
+        // glob(3) with flags of 0 does not match a leading dot with a
+        // wildcard, and neither should nil.
+        write(&etc.join("inc"), ".hidden.conf", "cachedir=/dot/cache\n");
         write(&etc, "10.conf", "include=inc/none.conf\nrootdir=/mnt\n");
 
         let text = load(&[etc.as_path()]);
@@ -233,6 +253,7 @@ mod tests {
         assert!(text.contains("cachedir=/b/cache"));
         // Only .conf files match, and a pattern that matches nothing is quiet.
         assert!(!text.contains("/txt/cache"));
+        assert!(!text.contains("/dot/cache"), "{text}");
         assert!(text.contains("rootdir=/mnt"));
         fs::remove_dir_all(&root).unwrap();
     }

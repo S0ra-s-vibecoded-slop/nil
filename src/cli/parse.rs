@@ -2,7 +2,7 @@ use crate::Res;
 
 use super::{
     command::{parse_command, parse_passthrough},
-    flags::parse_leading_flags,
+    flags::{Scan, parse_leading_flags},
     types::{ColorMode, Command, GlobalOpts, Parsed},
 };
 use std::ffi::OsString;
@@ -22,7 +22,8 @@ pub fn parse_args(args: &[OsString]) -> Res<Parsed> {
 /// same place in either, so the bytes survive.
 fn parse_with(text: &[String], raw: &[OsString]) -> Res<Parsed> {
     let mut opts = GlobalOpts::default();
-    let (index, early) = parse_leading_flags(text, &mut opts)?;
+    let scan = Scan::new(text, raw);
+    let (index, early) = parse_leading_flags(&scan, &mut opts)?;
     if let Some(command) = early {
         return Ok(Parsed { command, opts });
     }
@@ -46,7 +47,7 @@ fn parse_with(text: &[String], raw: &[OsString]) -> Res<Parsed> {
         return Ok(Parsed { command: Command::Version, opts });
     }
 
-    let command = parse_command(text, index, &mut opts)?;
+    let command = parse_command(&scan, index, &mut opts)?;
     Ok(Parsed { command, opts })
 }
 
@@ -287,6 +288,52 @@ mod tests {
                 ])],
             }
         );
+    }
+
+    #[test]
+    fn the_cachedir_flag_keeps_its_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+
+        // A directory name no UTF-8 conversion survives. NIL_CACHEDIR has
+        // always been read with var_os, so both routes now name the same
+        // directory rather than one of them naming a replacement character.
+        let dir =
+            OsString::from_vec(vec![b'/', b'c', b'a', b'c', b'h', b'e', 0xff]);
+        let whole = PathBuf::from(dir.as_os_str());
+
+        let parsed =
+            parse_args(&[OsString::from("--cachedir"), dir.clone()]).unwrap();
+        assert_eq!(parsed.opts.cachedir, Some(whole.clone()));
+
+        let mut inline = OsString::from("--cachedir=");
+        inline.push(dir.as_os_str());
+        let parsed = parse_args(&[inline]).unwrap();
+        assert_eq!(parsed.opts.cachedir, Some(whole.clone()));
+
+        // The same after a subcommand, where the flag is the subcommand's own.
+        let parsed = parse_args(&[
+            OsString::from("install"),
+            OsString::from("--cachedir"),
+            dir,
+            OsString::from("vim"),
+        ])
+        .unwrap();
+        assert_eq!(parsed.opts.cachedir, Some(whole));
+    }
+
+    #[test]
+    fn an_empty_cachedir_is_still_an_error() {
+        for args in [
+            vec![OsString::from("--cachedir"), OsString::from("")],
+            vec![OsString::from("--cachedir=")],
+        ] {
+            let err = parse_args(&args).unwrap_err();
+            assert!(
+                err.message.contains("--cachedir requires a directory"),
+                "{}",
+                err.message
+            );
+        }
     }
 
     #[test]
