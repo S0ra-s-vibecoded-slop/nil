@@ -60,15 +60,15 @@ like bare `nil`. `di` and `fi` follow the same rule.
 
 - `xbps` tools, `fzf`, and `sudo` or `doas` (or `NIL_ELEVATE`)
 - `aria2c` for parallel downloads
+- `xtools` (xlocate, specifically) for `nil whatprovides`
 
 Build with `cargo`. Install from source with `cargo install --path .`, or put
 a release binary in `$PATH`.
 
 `nil` elevates with `sudo -- <command>`, then `doas`, and runs directly when
-it is already root with `NIL_ROOT` set. The root guard blocks nil's own
-mutating commands when the caller is root and `NIL_ROOT` is unset. `nil -- ...`
-is the exception: the relay execs the xbps tool as it is, with neither
-elevation nor the guard.
+it is already root. The root guard blocks nil's own mutating commands when the
+caller is root and `NIL_ROOT` is unset. `nil -- ...` is the exception: the
+relay execs the xbps tool as it is, with neither elevation nor the guard.
 
 ## Notes
 
