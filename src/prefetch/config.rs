@@ -48,23 +48,42 @@ fn env_cachedir() -> Option<PathBuf> {
 }
 
 fn resolve_jobs(flag: Option<u32>) -> u32 {
+    match jobs_setting(flag) {
+        Ok(jobs) => jobs,
+        Err(value) => {
+            eprintln!(
+                "[nil] warning: invalid NIL_JOBS '{value}', using {DEFAULT_JOBS}"
+            );
+            DEFAULT_JOBS
+        }
+    }
+}
+
+fn jobs_setting(flag: Option<u32>) -> Result<u32, String> {
     if let Some(jobs) = flag {
-        return jobs;
+        return Ok(jobs);
     }
     let Ok(value) = env::var("NIL_JOBS") else {
-        return DEFAULT_JOBS;
+        return Ok(DEFAULT_JOBS);
     };
     let value = value.trim();
     if value.is_empty() {
-        return DEFAULT_JOBS;
+        return Ok(DEFAULT_JOBS);
     }
-    if let Ok(jobs) = value.parse::<u32>() {
-        jobs
-    } else {
-        eprintln!(
-            "[nil] warning: invalid NIL_JOBS '{value}', using {DEFAULT_JOBS}"
-        );
-        DEFAULT_JOBS
+    value.parse::<u32>().map_err(|_| value.to_string())
+}
+
+/// Whether a prefetch would run if aria2c were present. The preflight check
+/// uses this to warn about a missing aria2c only when the command would
+/// actually download with it: `--no-prefetch` and a job count of 0 or 1 switch
+/// the stage off on purpose.
+pub(crate) fn requested(opts: &GlobalOpts) -> bool {
+    if opts.no_prefetch {
+        return false;
+    }
+    match jobs_setting(opts.jobs) {
+        Ok(jobs) => jobs > 1,
+        Err(_) => DEFAULT_JOBS > 1,
     }
 }
 

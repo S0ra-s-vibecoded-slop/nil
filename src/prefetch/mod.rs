@@ -7,7 +7,9 @@ mod files;
 use aria2::run_aria2c;
 use files::{missing_packages, remove_incomplete};
 
-pub(crate) use config::{PrefetchConfig, cachedir_override, config_if_enabled};
+pub(crate) use config::{
+    PrefetchConfig, cachedir_override, config_if_enabled, requested,
+};
 pub(crate) use files::package_cached;
 
 pub(crate) fn prefetch(

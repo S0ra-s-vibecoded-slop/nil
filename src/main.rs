@@ -15,6 +15,7 @@ use crate::{
 mod args;
 mod cli;
 mod colors;
+mod deps;
 mod elevate;
 mod error;
 mod fzf;
@@ -62,7 +63,8 @@ fn main() -> ExitCode {
                 parsed.opts.color.enabled(std::io::stdout().is_terminal());
             let cli::Parsed { command, opts } = parsed;
 
-            dispatch(command, &opts, color_stdout)
+            deps::check(&command, &opts, color_stderr)
+                .and_then(|()| dispatch(command, &opts, color_stdout))
         }
         Err(err) => Err(err),
     };
